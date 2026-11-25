@@ -1,0 +1,159 @@
+# Forecast-driven planner agent: reads Prometheus and Open-Meteo, proposes operating limits,
+# publishes approved plans on grid.plan.v1 and asks OpenRouter for explanations.
+# Control effects still go through Action. Only the UI may call the planner API.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: planner
+  labels: {grid-stage: apps, grid-app: planner, grid-component: planner}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {grid-component: planner}
+  template:
+    metadata:
+      labels: {grid-app: planner, grid-component: planner}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext: {runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: planner
+          image: smart-grid-kind/planner:v1
+          imagePullPolicy: IfNotPresent
+          command: ["/opt/venv/bin/python", "-m", "planner", "--host", "0.0.0.0", "--port", "8090"]
+          env:
+            - {name: PLANNER_PROMETHEUS_URL, value: "http://monitoring-prometheus.observability:9090"}
+            - {name: KAFKA_BOOTSTRAP, value: "grid-kafka-bootstrap:9092"}
+            - {name: KAFKA_PREFIX, value: "integration-kind."}
+            - {name: PLANNER_TRANSFORMERS, value: "tx-001,tx-002,tx-003,tx-004,tx-005"}
+            - {name: PLANNER_LAT, value: "37.3352"}
+            - {name: PLANNER_LON, value: "-121.8811"}
+            - {name: PLANNER_MODEL, value: "google/gemini-2.5-flash-lite"}
+            - {name: PLANNER_FALLBACK_MODEL, value: "ibm-granite/granite-4.2-8b"}
+            - {name: AGENT_MODEL, value: "openai/gpt-4.1-mini"}
+            - {name: AGENT_MAX_RUNS_DAY, value: "20"}
+            - name: PLANNER_TOKEN
+              valueFrom: {secretKeyRef: {name: planner-runtime, key: PLANNER_TOKEN}}
+            - name: OPENROUTER_API_KEY
+              valueFrom: {secretKeyRef: {name: planner-runtime, key: OPENROUTER_API_KEY, optional: true}}
+          ports:
+            - {name: http, containerPort: 8090}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 256Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - {name: temp, mountPath: /tmp}
+          startupProbe: {httpGet: {path: /healthz, port: http}, periodSeconds: 5, failureThreshold: 24}
+          readinessProbe: {httpGet: {path: /healthz, port: http}, periodSeconds: 10, failureThreshold: 3}
+          livenessProbe: {httpGet: {path: /healthz, port: http}, periodSeconds: 10, failureThreshold: 6}
+      volumes:
+        - {name: temp, emptyDir: {sizeLimit: 64Mi}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: planner
+  labels: {grid-stage: apps, grid-component: planner}
+spec:
+  selector: {grid-component: planner}
+  ports:
+    - {name: http, port: 8090, targetPort: http}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: planner-ingress
+  labels: {grid-stage: policy}
+spec:
+  podSelector: {matchLabels: {grid-component: planner}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {grid-app: ui}
+      ports:
+        - {port: 8090, protocol: TCP}
+---
+# DNS egress comes from the namespace-wide dns policy.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: planner-egress
+  labels: {grid-stage: policy}
+spec:
+  podSelector: {matchLabels: {grid-component: planner}}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {grid-app: kafka}
+      ports:
+        - {port: 9092, protocol: TCP}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: observability}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: prometheus}
+      ports:
+        - {port: 9090, protocol: TCP}
+    # Open-Meteo and OpenRouter over HTTPS only; no other in-cluster or private address.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16]
+      ports:
+        - {port: 443, protocol: TCP}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kafka-planner-ingress
+  labels: {grid-stage: policy}
+spec:
+  podSelector: {matchLabels: {grid-app: kafka}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {grid-app: planner}
+      ports:
+        - {port: 9092, protocol: TCP}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: prometheus-planner-ingress
+  namespace: observability
+  labels: {grid-stage: policy}
+spec:
+  podSelector: {matchLabels: {app.kubernetes.io/name: prometheus}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: platform}
+          podSelector:
+            matchLabels: {grid-app: planner}
+      ports:
+        - {port: 9090, protocol: TCP}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ui-planner-egress
+  labels: {grid-stage: policy}
+spec:
+  podSelector: {matchLabels: {grid-app: ui}}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {grid-component: planner}
+      ports:
+        - {port: 8090, protocol: TCP}
