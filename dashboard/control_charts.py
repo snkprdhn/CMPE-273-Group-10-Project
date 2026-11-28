@@ -34,27 +34,34 @@ def time_axis():
     return dict(AXIS, type='time', axisLabel=dict(color=PALETTE['muted'], hideOverlap=True))
 
 
-def fleet_load(history):
-    """Stacked demand split with the net-load line and the capacity ceiling, in kW."""
+def fleet_load(history, unmanaged=None):
+    """Stacked demand split with the net-load line, the capacity ceiling, and optional unmanaged demand, in kW."""
     rows = recent(history)
     def column(i, sign=1):
         return [[ms(r[0]), None if r[i] is None else round(sign * r[i], 2)] for r in rows]
+    series = [
+        dict(name='Households', type='line', stack='demand', areaStyle=dict(opacity=.55), showSymbol=False, lineStyle=dict(width=1),
+             itemStyle=dict(color=PALETTE['blue']), data=column(3)),
+        dict(name='EV charging', type='line', stack='demand', areaStyle=dict(opacity=.65), showSymbol=False, lineStyle=dict(width=1),
+             itemStyle=dict(color=PALETTE['violet']), data=column(2)),
+        dict(name='Solar generation', type='line', stack='solar', areaStyle=dict(opacity=.5), showSymbol=False, lineStyle=dict(width=1),
+             itemStyle=dict(color=PALETTE['sky']), data=column(4, -1)),
+        dict(name='Net load', type='line', showSymbol=False, lineStyle=dict(width=2, color=PALETTE['text']),
+             itemStyle=dict(color=PALETTE['text']), data=column(1)),
+        dict(name='Capacity', type='line', showSymbol=False, lineStyle=dict(width=1.5, type='dashed', color=PALETTE['red']),
+             itemStyle=dict(color=PALETTE['red']), data=column(5)),
+    ]
+    if unmanaged:
+        shadow = recent(unmanaged)
+        series.append(dict(
+            name='Without throttling', type='line', showSymbol=False,
+            itemStyle=dict(color=PALETTE['cyan']), lineStyle=dict(width=1.5, type='dashed'),
+            data=[[ms(r[0]), None if r[1] is None else round(r[1], 1)] for r in shadow],
+        ))
     option = base('Fleet demand, kW')
-    option['grid']['top'] = 56         # the five-entry legend wraps onto two rows in the right rail
+    option['grid']['top'] = 56         # the legend wraps onto two rows in the right rail
     option['legend'].update(left='center', right=None, top=0)
-    option.update(xAxis=time_axis(), yAxis=dict(type='value', **AXIS),
-        series=[
-            dict(name='Households', type='line', stack='demand', areaStyle=dict(opacity=.55), showSymbol=False, lineStyle=dict(width=1),
-                 itemStyle=dict(color=PALETTE['blue']), data=column(3)),
-            dict(name='EV charging', type='line', stack='demand', areaStyle=dict(opacity=.65), showSymbol=False, lineStyle=dict(width=1),
-                 itemStyle=dict(color=PALETTE['violet']), data=column(2)),
-            dict(name='Solar generation', type='line', stack='solar', areaStyle=dict(opacity=.5), showSymbol=False, lineStyle=dict(width=1),
-                 itemStyle=dict(color=PALETTE['sky']), data=column(4, -1)),
-            dict(name='Net load', type='line', showSymbol=False, lineStyle=dict(width=2, color=PALETTE['text']),
-                 itemStyle=dict(color=PALETTE['text']), data=column(1)),
-            dict(name='Capacity', type='line', showSymbol=False, lineStyle=dict(width=1.5, type='dashed', color=PALETTE['red']),
-                 itemStyle=dict(color=PALETTE['red']), data=column(5)),
-        ])
+    option.update(xAxis=time_axis(), yAxis=dict(type='value', **AXIS), series=series)
     return option
 
 
@@ -65,6 +72,7 @@ Y_MAX = 108                                         # y runs 0..108: nodes use 6
 EXTRA_LOADED = 3   # most-loaded unmanaged transformers shown next to the managed ones
 TELEMETRY = '#22d3ee'
 COMMANDING = ('COMMANDS_DISPATCHED', 'ACKS_PENDING', 'RESTORE_DISPATCHED')   # commands are travelling to the chargers
+ENFORCING = ('REDUCTION_CONFIRMED', 'RECOVERY_MONITORING')                   # throttle limit actively enforced at chargers
 
 
 def topology_nodes(transformers, extra=EXTRA_LOADED):
@@ -150,8 +158,11 @@ def topology(transformers, throttled=None, selected=None, motion=True, actions=N
             telemetry.append(dict(coords=[charger, saga]))
             action = in_flight.get(name)
             if action:
-                if action.get('status') in COMMANDING:
-                    commands.append(dict(coords=[saga, charger]))
+                status = action.get('status')
+                if status in COMMANDING:
+                    commands.append(dict(coords=[saga, charger], lineStyle=dict(width=2.5, opacity=.95, type='solid')))
+                elif status in ENFORCING:
+                    commands.append(dict(coords=[saga, charger], lineStyle=dict(width=1.3, opacity=.55, type='dashed')))
                 if int(action.get('acknowledged_device_count') or 0) > 0:
                     acks.append(dict(coords=[charger, saga]))
     n = len(in_flight) + len(held)

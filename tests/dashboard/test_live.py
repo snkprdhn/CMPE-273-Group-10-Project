@@ -112,6 +112,18 @@ def test_ev_rush_overloads_the_chosen_transformer_and_the_pipeline_reacts(page, 
     httpx.post(BACKEND + '/_reset', trust_env=False)
 
 
+def test_decision_log_audit_and_filter(page, servers):
+    live(page)
+    page.get_by_role('button', name='All heroes').click()
+    expect(page.get_by_role('button', name='tx-003 only')).to_be_visible()
+    page.get_by_text('throttled 10 lowest-priority chargers · 44/46 kW confirmed').first.click()
+    dialog = page.get_by_role('dialog', name='Action causal audit')
+    expect(dialog.get_by_text('Action ID')).to_be_visible(timeout=8000)
+    expect(dialog.get_by_text('Leader epoch')).to_be_visible()
+    page.get_by_role('button', name='Close audit').click()
+    expect(dialog).not_to_be_visible()
+
+
 def test_decision_log_is_in_the_right_rail(page, servers):
     live(page)
     expect(page.get_by_role('heading', name='Decision log')).to_be_visible()
@@ -126,6 +138,7 @@ def test_cloud_cover_button_sends_a_bounded_fleet_injection(page, servers):
     expect(button).to_be_visible(timeout=12000)
     button.click()
     expect(page.get_by_text('Sent: Cloud cover for 30 s.')).to_be_visible(timeout=8000)
+    expect(page.locator('.cr-chip', has_text='Cloud cover ·')).to_be_visible(timeout=8000)
     sent = [row for row in backend_log() if row['path'] == '/inject']
     assert json.loads(sent[-1]['body']) == {'kind': 'cloud_cover', 'seconds': 30}
 
@@ -335,4 +348,5 @@ def test_kafka_stage_shows_the_ingested_total_and_pipeline_health_details(page, 
     expect(page.get_by_text('10.1 s')).to_be_visible()
     expect(page.get_by_text('P0: 66.0/s (lag 10)')).to_be_visible()
     expect(page.get_by_text('S0: 133.0/s')).to_be_visible()
+    expect(page.get_by_text('Loop SLA:')).to_be_visible()
     expect(page.locator('tr', has_text='Rejected (DLQ)')).to_contain_text('0')

@@ -1,8 +1,47 @@
 # Implementation status
 
-Updated **2026-11-27 (America/Los_Angeles)**. The system is deployed on the AKS review cluster and in soak toward the Mon 2026-11-30 demonstration. Read the [master guide](../MASTER_GUIDE.md) and [demo UI plan](DEMO_UI_PLAN.md) for the architecture, deferred Phase 3 scope, and demo script. Nothing is committed or pushed. The detailed per-milestone logs from before this cleanup are kept privately in `.tools/backup/`.
+Updated **2026-11-28 (America/Los_Angeles)**. The system is deployed on the AKS review cluster and in soak toward the Mon 2026-11-30 demonstration. Read the [master guide](../MASTER_GUIDE.md) and [demo UI plan](DEMO_UI_PLAN.md) for the architecture, deferred Phase 3 scope, and demo script. Local Phase 1/2 audit + UI polish changes are deployed to AKS; workspace commits beyond `14df475` await push authorization. The detailed per-milestone logs from before cleanup are kept privately in `.tools/backup/`.
 
-## Current milestone: Live demo audit fixes (`ui` & Grafana) rolled out to AKS — 2026-11-27
+## Current milestone: Live demo high-impact upgrades & optional polish rolled out to AKS — 2026-11-28
+
+Rolled out updated `Deployment/api`, `Deployment/ui`, and `ConfigMap/demo-grid-pipeline` on AKS (Phase 3 features remain explicitly deferred per [DEMO_UI_PLAN.md](DEMO_UI_PLAN.md)).
+
+- **`/live` (`ui`)**:
+  - Polls `/actions` and `fleet /status` every `2.5 s` (`CONTROL_TIMEOUT = 2.0 s`), adding live Chaos Dock countdown pills (`tx-00N rush · Xs`, `Cloud cover · Xs`, etc.).
+  - Closed-loop topology distinguishes in-flight commands (`COMMANDS_DISPATCHED`, `ACKS_PENDING`, `RESTORE_DISPATCHED` as solid bold amber arrows) from active enforced caps (`REDUCTION_CONFIRMED`, `RECOVERY_MONITORING` as dashed amber lines alongside green acks).
+  - Decision log adds an `All heroes` / selected-transformer filter toggle and clickable **Action causal audit** modal (trigger window/load %, leader epoch, confirmed vs. target kW, per-charger command outcomes).
+  - Added fleet-wide `Without throttling` dashed curve on `FLEET LOAD AND CAPACITY, KW`, priority-spared counts in the `Throttled EVs` KPI & saga subtitle, `overloads shaved` in `Peak avoided`, `Loop SLA:` readout on `Pipeline health`, and separated legacy stale `ev-001` behind a `Show stale (1)` toggle so live counts read `/70`.
+- **Fallback `/operator` & Projection API (`api`, `ui`)**:
+  - Sorted `GET /api/v1/alerts` newest-first (`opened_at` desc) symmetrically with `/actions`, bounded live `Operations.snapshot()` paging on `alerts`/`actions` (`max_pages=1`), and excluded `Loading → Live` status churn from triggering `Overview` full DOM rebuilds (`current_fingerprint()`).
+  - `/operator` live load time improved from `19.5 s` to `6.05 s` with `0` disconnect errors and `0` ECharts `beforeUnmount` console errors.
+- **Grafana (`observability/demo_dashboards.py`)**: `grid-pipeline` `Rejected (DLQ)` panel shows `0` instead of `no data` while Flink is running (`... or (max(flink_taskmanager_job_task_busyTimeMsPerSecond) * 0)`).
+
+### Deployed AKS image digests
+
+| Deployment | Image | Rollback template |
+|---|---|---|
+| `Deployment/api` | `smartgridevreview9e9.azurecr.io/smart-grid-kind/api@sha256:512122de8f00760f567fd17c959e0cab0972b214fc7db720cc1e1a16c1f16909` (`api-v2-20261128181006`) | `.tools/aks-demo/api-previous-image.txt` (`api@sha256:3bcb2e51…`) & `.tools/aks-review/phase1-2/api-before-v2.json` |
+| `Deployment/projection` | `smartgridevreview9e9.azurecr.io/smart-grid-kind/api@sha256:3bcb2e51e6b9eecd8ab9ce541a6e4e8a0d6cf1981fa58f30f96780e18da4a825` | `.tools/aks-review/phase1-2/projection-before.json` |
+| `Deployment/ui` | `smartgridevreview9e9.azurecr.io/smart-grid-kind/ui@sha256:96ca9f1b6f9a7becb9abc615b6f66dfb5dcf6bb2a9db0e473078795f5abdf7f5` (`ui-v3-20261128181540`) | `.tools/aks-demo/ui-previous-image.txt` (`ui@sha256:ec97ff49…`) & `.tools/aks-review/phase1-2/ui-before-v2.json` |
+| `Deployment/fleet` | `smartgridevreview9e9.azurecr.io/smart-grid-kind/fleet@sha256:cc81a1355dcbfc2d87c9314635bc835fa1c79148c59142c90bc994d9dfd8ceb2` | `.tools/aks-review/phase1-2/fleet-before.json` |
+| Grafana `demo-grid-*` ConfigMaps (`observability`) | Updated `demo-grid-pipeline` (plus earlier `control-room`, `kafka`) | `.tools/aks-review/phase1-2/demo-dashboards-before.json` |
+
+### Executed verification
+
+| Target | Command / check | Executed result |
+|---|---|---|
+| Contracts & manifests | `make contracts BASE_REF=origin/DERMS && make delivery-render` | `214` contract checks passed (`0.24s`); all 6 Helm charts & compose config `PASS` |
+| Observability & dashboards | `make observability-test && make dashboard-test` | `8` observability tests (`0.10s`) and `131` Chromium Playwright dashboard tests (`138.73s`) passed |
+| Projection API (local PG) | `make infra-up && PROJECTION_TEST_DSN=... pytest -q tests/projection/test_api.py tests/projection/test_dashboard_boundary.py` | `12 passed in 4.32s` (includes `test_alerts_sorted_newest_first`) |
+| AKS health & endpoints | `/healthz`, `/readyz`, `.venv/bin/python -m tools.demo_check` | All checks `PASS` (`output freshness 3.9 s`, `flink consumer lag 173`, `flink busy 23.1%`, `12.1 completed in 10 min`, `0` held plans, `postgres replication slot lag 4 MB`, `ui` & `api` `0` restarts) |
+| AKS live browser audit | Playwright Chromium on `/live`, `/operator`, `/grafana/d/grid-pipeline` | `/live`: `0` errors, `1440×900` fits dock (`fleetBottom 748 <= dockTop 843`), `Without throttling` fleet curve, `All heroes` / `tx-003 only` toggle, causal audit modal w/ charger outcomes, `Cloud cover · 30s` countdown pill, `70 chargers` (`Show stale (1)` toggle), `Loop SLA:`. `/operator`: loads `LIVE` in `6.05s`, navigates all views (`0.1s–1.46s`), `0` errors, `0` disconnects. Grafana `grid-pipeline`: `gf_pipeline_has_no_data: false`, `0` errors. |
+
+Limitations / unverified:
+- `Deployment/projection` keeps digest `api@sha256:3bcb2e51…` (only HTTP serving in `projection/api.py` changed, so the streaming consumer did not need a `Recreate` pause).
+- `ev-001` legacy fixture entry remains in the `/devices` DB, separated under `Show stale (1)` on `/live`.
+- Phase 3 PRD features remain deferred per [DEMO_UI_PLAN.md](DEMO_UI_PLAN.md).
+
+## Previous milestone: Live demo audit fixes (`ui` & Grafana) rolled out to AKS — 2026-11-27
 
 Rolled out UI and Grafana fixes on top of the Phase 1/2 AKS deployment after auditing live `/live`, `/operator`, and `/grafana/` against the PRD and [demo UI plan](DEMO_UI_PLAN.md) (Phase 3 remains explicitly deferred).
 

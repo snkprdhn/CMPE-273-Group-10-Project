@@ -177,6 +177,9 @@ def create_app(store, identities=None, mocks=None, oidc=None, *, live=False):
                 if collection == 'actions':
                     # Newest transitions first so page 1 (?limit=200) includes live/recent incidents even with 24h history.
                     items.sort(key=lambda a: (instant(a['transition_time']), a['action_id']), reverse=True)
+                elif collection == 'alerts':
+                    # Newest alerts first so page 1 (?limit=200) holds active/recent alerts across the rolling retention window.
+                    items.sort(key=lambda a: (instant(a.get('opened_at') or a.get('resolved_at')), a['alert_id']), reverse=True)
                 limit = q.get('limit', 50)
                 fresh_seconds = store_module.FRESH_SECONDS
                 def observed_freshness(item):

@@ -39,6 +39,7 @@ DEMAND_CHARGE = 25.0          # illustrative $ per kW-month
 DEVICES_TTL = 30              # the charger list stays "watched" this long after a tab last showed the Devices view
 DEVICES_EVERY = 10            # seconds between charger list fetches while it is watched
 THROTTLING = ('COMMANDS_DISPATCHED', 'ACKS_PENDING', 'REDUCTION_CONFIRMED', 'RECOVERY_MONITORING')   # a throttle is in force
+CONTROL_TIMEOUT = 2.0         # bounds GET /status against the fleet control port
 TRIGGER_KEEP = 4000           # trigger-window utilizations remembered for the decision log
 TRIGGER_LOOKUP = 12           # newest actions whose trigger window is looked up
 TRIGGER_TRIES = 3             # polls spent looking for one action's trigger window
@@ -208,6 +209,19 @@ def charger_state(charger, throttling, settled=None):
     return 'Spared' if charger['tx'] in (settled if settled is not None else throttling) and online and charging and charger['controllable'] else 'Normal'
 
 
+def partition_chargers(chargers):
+    """Separate live fleet chargers from orphaned stale two-segment fixtures when indexed fleet IDs exist."""
+    if not any(len(c['id'].split('-')) >= 3 for c in chargers):
+        return list(chargers), []
+    active, legacy = [], []
+    for c in chargers:
+        if c['freshness'] == 'STALE' and len(c['id'].split('-')) < 3:
+            legacy.append(c)
+        else:
+            active.append(c)
+    return active, legacy
+
+
 class FleetData:
     def __init__(self, prometheus, api=None, token=None, fleet=None, fleet_token=None, clock=time.time):
         self.prometheus, self.api, self.token = prometheus.rstrip('/'), api, token
@@ -235,10 +249,12 @@ class FleetData:
         self._devices_at = -1e9
         self._inflight, self._last_fetch = {}, {}
         self.fleet_history = deque(maxlen=KEEP)            # (t, net, ev, meter, solar, capacity)
+        self.fleet_unmanaged = deque(maxlen=KEEP)          # (t, total offered load across transformers)
         self.util_history = {}                              # transformer -> deque[(t, utilization, net, capacity)]
         self.unmanaged_history = {}                         # transformer -> deque[(t, offered net kW)]
         self.tx_history = {}                                # transformer -> deque[(t, net, ev, meter, solar, capacity)]
         self.pipeline_history = deque(maxlen=KEEP)         # (t, producer, kafka_in, kafka_out, busy, lag_total)
+        self.fleet_status = {}                              # live chaos & overload countdowns from fleet /status
         self.updated = 0.0
         self.errors = {}
         self.last_injection = 0.0
@@ -306,6 +322,13 @@ class FleetData:
                 if offered is not None:
                     self.unmanaged_history.setdefault(name, deque(maxlen=KEEP)).append((t, offered))
                 detail.append((t, v, *(per[k].get(name, {}).get(t) or 0.0 for k in ('ev', 'meter', 'solar')), c))
+        if any(per['unmanaged'].values()):
+            for t in sorted(columns['net']):
+                if latest and (columns['capacity'].get(t) or 0) < latest * .8:
+                    continue
+                total = sum(per['unmanaged'].get(n, {}).get(t, per['net'][n].get(t) or 0.0)
+                            for n in per['net'] if per['net'][n].get(t) is not None)
+                self.fleet_unmanaged.append((t, round(total, 2)))
 
     async def poll(self):
         names = list(TX)
@@ -346,6 +369,9 @@ class FleetData:
             totals = [sum(v[k] or 0 for v in fresh.values()) for k in ('net', 'ev', 'meter', 'solar', 'capacity')]
             if not self.fleet_history or now - self.fleet_history[-1][0] >= STEP - .5:
                 self.fleet_history.append((now, *totals))
+                if columns['unmanaged']:
+                    offered_total = sum(columns['unmanaged'].get(n, fresh[n]['net'] or 0.0) for n in fresh)
+                    self.fleet_unmanaged.append((now, round(offered_total, 2)))
         self.scalars = {n: scalar(r or []) for n, r in zip(SCALARS, scalar_rows)}
         self.lag = by_label(lag_rows or [], 'consumergroup')
         self.volumes = by_label(volume_rows or [], 'persistentvolumeclaim')
@@ -442,6 +468,15 @@ class FleetData:
             peak += max(sum(kw * overlap(s, e, t - ROLLING, t) for s, e, kw in spans) / ROLLING
                         for t in candidates if low <= t <= now)
         return dict(shed_kw=shed, peak_avoided_kw=peak, kwh_shifted=kwh, dollars=peak * DEMAND_CHARGE)
+
+    def overloads_shaved(self, now=None):
+        """Distinct confirmed-reduction episodes overlapping the last hour."""
+        now = self.clock() if now is None else now
+        if 'api' in self.errors and self.api_good_at is not None:
+            now = min(now, self.api_good_at)
+        low = now - HOUR
+        return sum(1 for segments in self.segments.values() for s, e, kw in segments
+                   if kw > 0 and s < now and (e is None or e >= low))
 
     def loadable(self, tx):
         """False for a transformer the API does not manage: /loads answers 404 there, so it is never requested.
@@ -604,14 +639,26 @@ class FleetData:
         except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
             self.errors['devices'] = 'unreachable'
 
+    async def poll_fleet_status(self):
+        """Poll active fault injections and forced overloads from the fleet control endpoint."""
+        if not self.fleet or not self.fleet_token:
+            return
+        try:
+            response = await self.http.get(self.fleet + '/status', headers={'Authorization': 'Bearer ' + self.fleet_token}, timeout=CONTROL_TIMEOUT)
+            response.raise_for_status()
+            body = response.json()
+            if isinstance(body, dict):
+                self.fleet_status = body
+        except (httpx.HTTPError, ValueError):
+            pass
+
     async def run(self):
         await self.backfill()
         ticks = 0
         while not self.stopped:
             try:
-                await self.poll()
+                await asyncio.gather(self.poll(), self.poll_api(), self.poll_fleet_status())
                 if ticks % 2 == 0:
-                    await self.poll_api()
                     await self.poll_loads()
                     await self.poll_devices()
             except Exception as exc:   # one bad poll must not end the loop
@@ -628,7 +675,10 @@ class FleetData:
         self.last_injection = self.clock()
         response = await self.http.post(self.fleet + path, json=body, headers={'Authorization': 'Bearer ' + self.fleet_token})
         response.raise_for_status()
-        return response.json()
+        status = response.json()
+        if isinstance(status, dict) and ('active' in status or 'overloads' in status):
+            self.fleet_status = status
+        return status
 
     def age(self):
         return None if not self.updated else max(0.0, self.clock() - self.updated)

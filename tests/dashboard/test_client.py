@@ -313,3 +313,26 @@ def test_review_empty_fixture_configuration_returns_success_and_recovers():
             assert (await client.post('/fixture', json={'fault':''})).status_code == 200
     with ThreadPoolExecutor(max_workers=1) as pool:
         pool.submit(asyncio.run, check()).result(timeout=10)
+
+
+def test_live_snapshot_bounds_alert_and_action_pages():
+    async def check():
+        pages = []
+        def handler(request):
+            path = request.url.path.removeprefix('/api/v1')
+            pages.append((path, request.url.params.get('cursor')))
+            if path == '/overview':
+                return httpx.Response(200, json=dict(transformer_count=0, critical_count=0, total_net_load_kw=0, highest_risk=[], freshness='FRESH'),
+                                      headers={'X-Event-ID': 'c:1', 'X-Snapshot-At': '2026-11-28T00:00:00Z'})
+            if path == '/scenarios':
+                return httpx.Response(200, json=dict(scenarios=['normal'], active_run=None))
+            nxt = 'p2' if path in ('/alerts', '/actions') and 'cursor' not in request.url.params else None
+            return httpx.Response(200, json=dict(items=[], next_cursor=nxt, freshness='FRESH'))
+        source = Operations('http://fixture/api/v1', 'fixture-operator-token', sse_min_interval=2.0)
+        await source.http.aclose()
+        source.http = httpx.AsyncClient(base_url='http://fixture/api/v1', transport=httpx.MockTransport(handler))
+        assert await source.snapshot(reset=True)
+        assert ('/alerts', 'p2') not in pages and ('/actions', 'p2') not in pages
+        await source.close()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(asyncio.run, check()).result(timeout=10)

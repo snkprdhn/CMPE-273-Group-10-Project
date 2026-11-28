@@ -193,3 +193,20 @@ def test_actions_sorted_newest_first_and_freshness_tracks_loads(store, records, 
         assert body['freshness'] == 'FRESH'
         monkeypatch.setattr(api, 'utc', lambda: end + timedelta(seconds=60))
         assert c.get('/api/v1/actions?limit=1', headers=HEADERS).json()['freshness'] == 'STALE'
+
+
+def test_alerts_sorted_newest_first(store, records):
+    import projection.api as api
+    raw_now = utc()
+    end = raw_now.replace(second=(raw_now.second // 5) * 5, microsecond=0)
+    store.context(records)
+    older = deepcopy(next(r for r in records['events'] if r['topic'] == 'grid.alert.v1'))
+    older['event']['event_id'] = str(uuid4())
+    older['event']['payload'].update(alert_id='zzzz-old-alert', opened_at=(end - timedelta(minutes=10)).isoformat().replace('+00:00', 'Z'))
+    newer = deepcopy(older)
+    newer['event']['event_id'] = str(uuid4())
+    newer['event']['payload'].update(alert_id='aaaa-new-alert', opened_at=(end - timedelta(minutes=1)).isoformat().replace('+00:00', 'Z'))
+    feed(store, [older, newer], now=end)
+    with TestClient(create_app(store, IDENTITIES)) as c:
+        items = c.get('/api/v1/alerts?limit=1', headers=HEADERS).json()['items']
+        assert len(items) == 1 and items[0]['alert_id'] == 'aaaa-new-alert'

@@ -61,6 +61,7 @@ def create_app(clock=time.time):
     delay = {'loads': 0.0}
     actions_available = True
     offered_available = False
+    bursts = {}
 
     @app.middleware('http')
     async def record(request: Request, call_next):
@@ -82,6 +83,7 @@ def create_app(clock=time.time):
     async def reset():
         nonlocal actions_available, offered_available
         forced.clear()
+        bursts.clear()
         delay['loads'] = 0.0
         actions_available = True
         offered_available = False
@@ -227,6 +229,12 @@ def create_app(clock=time.time):
                               window_end=stamp(window_end), revision=0, net_load_kw=net_at(tx, window_end.timestamp()), capacity_kw=CAPACITY))
         return JSONResponse(dict(items=items, next_cursor=None, freshness='FRESH'))
 
+    @app.get('/status')
+    async def status():
+        now = clock()
+        active_overloads = {k: round(v[0] + v[1] - now, 1) for k, v in list(forced.items()) if v[0] + v[1] > now}
+        return {'overloads': active_overloads, 'active': dict(bursts)}
+
     @app.post('/overload')
     async def overload(request: Request):
         body = await request.json()
@@ -234,13 +242,14 @@ def create_app(clock=time.time):
         if body.get('transformer') not in MANAGED or isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 30 <= seconds <= 180:
             return JSONResponse({'error': 'transformer must be a managed one and seconds 30..180'}, status_code=400)
         forced[body['transformer']] = (clock(), float(seconds))
-        return {'overloads': {k: round(v[0] + v[1] - clock(), 1) for k, v in forced.items()}}
+        return await status()
 
     @app.post('/inject')
     async def inject(request: Request):
         body = await request.json()
         if body.get('kind') not in ('out_of_order', 'duplicates', 'very_late', 'cloud_cover') or not 5 <= body.get('seconds', 0) <= 300:
             return JSONResponse({'error': 'invalid injection kind or duration'}, status_code=400)
-        return {'ok': True}
+        bursts[body['kind']] = float(body['seconds'])
+        return await status()
 
     return app

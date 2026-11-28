@@ -795,7 +795,8 @@ def configure(fixture=False, api_url=None):
             ui.label('Timeline contains retained load windows and latest alert/action transitions. v1 does not expose every historical saga transition.').classes('muted text-sm')
 
         def current_fingerprint():
-            return (source.revision, source.status, tuple(sorted(source.errors.items())), tuple(sorted(source.health.items())),
+            live_flag = source.status == 'Live' if selected['page'] in ('Flow Map', 'Transformers') else bool(source.data)
+            return (source.revision, live_flag, tuple(sorted(source.errors.items())), tuple(sorted(source.health.items())),
                     selected['page'], selected['transformer'], selected['search'], selected['severity'], selected['status'],
                     playback['scenario'], playback['phase'], source.range_minutes)
 

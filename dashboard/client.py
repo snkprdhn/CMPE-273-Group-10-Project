@@ -84,17 +84,18 @@ class Operations:
         response.raise_for_status()
         return response
 
-    async def collection(self, path, params=None):
+    async def collection(self, path, params=None, max_pages=None):
         params = dict(params or {}, limit=200)
-        items, cursors = [], set()
+        items, cursors, pages = [], set(), 0
         while True:
             response = await self.get(path, params)
             page = decode_json(response.content)
             shape = {'transformers':'TransformerPage', 'devices':'DeviceViewPage', 'actions':'ActionPayloadPage', 'alerts':'AlertPayloadPage', 'loads':'LoadPayloadPage'}[path.split('/')[-1]]
             validate(shape, page)
             items.extend(page['items'])
+            pages += 1
             cursor = page.get('next_cursor')
-            if not cursor:
+            if not cursor or (max_pages is not None and pages >= max_pages):
                 return dict(page, items=items)
             if cursor in cursors:
                 raise ValueError('Repeated page cursor')
@@ -117,6 +118,8 @@ class Operations:
                         value = decode_json(response.content)
                         validate('Overview' if name == 'overview' else 'ScenarioCatalog', value)
                         return name, value, response.headers if name == 'overview' else None, None
+                    if self.sse_min_interval > 0 and name in ('alerts', 'actions'):
+                        return name, await self.collection('/' + name, max_pages=1), None, None
                     return name, await self.collection('/' + name), None, None
                 except (httpx.HTTPError, ValueError, KeyError, ValidationError) as exc:
                     return name, None, None, error_text(exc)

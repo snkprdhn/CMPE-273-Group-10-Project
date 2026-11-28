@@ -179,8 +179,9 @@ def test_closed_loop_draws_commands_and_acks_only_while_an_action_is_in_flight()
     assert [len(o['series']) for o in (idle, busy, held)] == [6, 6, 6]                     # fixed series count: updates merge
     assert [s['type'] for s in busy['series']] == [s['type'] for s in idle['series']]
     commands, acks = busy['series'][2], busy['series'][3]
-    saga, charger = [charts.STAGE_X['saga'], 50], charts.STAGE_X['charger']
-    assert len(commands['data']) == 2 and all(line['coords'][0] == saga and line['coords'][1][0] == charger for line in commands['data'])
+    saga, charger = [charts.STAGE_X['saga'], 50], [charts.STAGE_X['charger']][0]
+    assert len(commands['data']) == 3 and all(line['coords'][0] == saga and line['coords'][1][0] == charger for line in commands['data'])
+    assert [line['lineStyle']['type'] for line in commands['data']] == ['dashed', 'solid', 'solid']   # tx-001 held cap, tx-002 & tx-003 dispatching
     assert len(acks['data']) == 2 and all(line['coords'][1] == saga and line['coords'][0][0] == charger for line in acks['data'])   # tx-002 has no acks yet
     assert commands['lineStyle']['color'] == charts.PALETTE['amber'] and acks['lineStyle']['color'] == charts.PALETTE['green']
     assert commands['lineStyle']['curveness'] and commands['effect']['symbol'] == 'arrow' and commands['effect']['show'] is True
@@ -993,15 +994,42 @@ def test_alerts_are_no_longer_fetched():
     assert paths == ['/v1/actions'] and not hasattr(fleet, 'alerts')
 
 
-def test_command_lines_only_while_commands_travel_and_tooltips_escape_names():
-    for status, lines in (('PLAN_CREATED', 0), ('COMMANDS_DISPATCHED', 1), ('ACKS_PENDING', 1), ('REDUCTION_CONFIRMED', 0), ('RECOVERY_MONITORING', 0),
-                          ('RESTORE_DISPATCHED', 1), ('COMPLETED', 0)):
+def test_command_lines_differentiate_in_flight_and_active_enforcement_with_escaped_tooltips():
+    for status, lines, style in (('PLAN_CREATED', 0, None), ('COMMANDS_DISPATCHED', 1, 'solid'), ('ACKS_PENDING', 1, 'solid'),
+                                 ('REDUCTION_CONFIRMED', 1, 'dashed'), ('RECOVERY_MONITORING', 1, 'dashed'),
+                                 ('RESTORE_DISPATCHED', 1, 'solid'), ('COMPLETED', 0, None)):
         option = charts.topology(fleet(), actions=[a_action('tx-001', status, 2)])
         assert len(option['series'][2]['data']) == lines, status
+        if style:
+            assert option['series'][2]['data'][0]['lineStyle']['type'] == style
     hostile = {'<img src=x onerror=alert(1)>': dict(utilization=50, net=50, capacity=100, band='normal', managed=True)}
     option = charts.topology(hostile)
     tips = ' '.join(n['tooltip']['formatter'] for n in option['series'][4]['data'] if 'tooltip' in n and 'formatter' in n['tooltip'])
     assert '<img' not in tips and '&lt;img' in tips
+
+
+def test_fleet_shadow_countdowns_legacy_partition_and_business_badges():
+    from dashboard.control_room import action_commands, dock_countdowns
+    from dashboard.fleet_data import partition_chargers
+    history = [(t, 100 + t, 40, 50, 10, 300) for t in range(1000, 1600, 5)]
+    shadow = [(t, 140 + t) for t in range(1000, 1600, 5)]
+    opt = charts.fleet_load(history, shadow)
+    assert opt['series'][-1]['name'] == 'Without throttling' and opt['series'][-1]['lineStyle']['type'] == 'dashed'
+    tiles = {t['key']: t for t in kpi_tiles(
+        dict(counts={'normal': 1, 'warning': 0, 'critical': 0}, totals=dict(net=200, capacity=300), count=1, utilization=66.7),
+        dict(controllable=70, output_age_ms=5000), [], dict(peak_avoided_kw=40.0, kwh_shifted=10.0, dollars=1000.0),
+        overloads=3, spared=8, active_controllable=70)}
+    assert '3 shaved' in tiles['peak']['sub'] and '8 priority-spared' in tiles['throttled']['sub']
+    assert '· 8 priority-spared' in saga_steps(saga('REDUCTION_CONFIRMED', 6, confirmed=35.0), 96, spared=8)
+    chips = dock_countdowns({'overloads': {'tx-003': 62.4, '<img src=x>': 5}, 'active': {'cloud_cover': 18.2, 'very_late': 0}})
+    assert 'tx-003 rush · 62s' in chips and 'Cloud cover · 18s' in chips and '<img' not in chips and 'Delayed packets' not in chips
+    live, stale = partition_chargers([dict(id='ev-001', freshness='STALE'), dict(id='ev-001-01', freshness='FRESH'), dict(id='ev-001-02', freshness='STALE')])
+    assert [c['id'] for c in live] == ['ev-001-01', 'ev-001-02'] and [c['id'] for c in stale] == ['ev-001']
+    fixture_live, fixture_stale = partition_chargers([dict(id='ev-001', freshness='STALE'), dict(id='ev-002', freshness='FRESH')])
+    assert len(fixture_live) == 2 and fixture_stale == []
+    cmds = action_commands('a1', [dict(id='ev-2', tx='tx-001', priority=2, last=dict(action_id='a1', outcome='APPLIED', previous=7.2, applied=1.4, at='2026-11-28T00:00:01Z')),
+                                  dict(id='ev-1', tx='tx-001', priority=1, last=dict(action_id='a2', outcome='APPLIED', previous=7.2, applied=1.4, at='2026-11-28T00:00:01Z'))])
+    assert [c['device'] for c in cmds] == ['ev-2'] and cmds[0]['rate'] == '7.2 → 1.4 kW'
 
 
 def test_solar_label_names_zero_output_and_monitor_only_detail_has_no_shadow_series():

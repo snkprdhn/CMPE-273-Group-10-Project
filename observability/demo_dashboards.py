@@ -153,7 +153,7 @@ def pipeline():
     b.series('Duplicates dropped, per minute', [('sum(increase(flink_taskmanager_job_task_operator_duplicates[1m]))', 'duplicates')], width=6)
     b.series('Late events accepted (windows corrected)', [('sum(increase(flink_taskmanager_job_task_operator_corrections[1m]))', 'window corrections')], width=6)
     b.series('Too late, audited', [('sum(increase(flink_taskmanager_job_task_operator_very_late[1m]))', 'late topic')], width=6)
-    b.series('Rejected (DLQ)', [('sum(increase(flink_taskmanager_job_task_operator_dlq[1m]))', 'dead letter')], width=6)
+    b.series('Rejected (DLQ)', [('sum(increase(flink_taskmanager_job_task_operator_dlq[1m])) or (max(flink_taskmanager_job_task_busyTimeMsPerSecond) * 0)', 'dead letter')], width=6)
     b.series('Injected faults, per minute', [
         ('sum(increase(devices_fleet_late_injected_total[1m]))', 'delayed'),
         ('sum(increase(devices_fleet_duplicates_injected_total[1m]))', 'duplicated'),

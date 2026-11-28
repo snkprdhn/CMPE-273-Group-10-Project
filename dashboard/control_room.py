@@ -8,7 +8,7 @@ import os
 from nicegui import app, background_tasks, ui
 
 from dashboard import control_charts as charts
-from dashboard.fleet_data import COUNTED, DEMAND_CHARGE, FleetData, HELD_STATES, SETTLED, charger_state, epoch, from_environment, throttling_actions
+from dashboard.fleet_data import COUNTED, DEMAND_CHARGE, FleetData, HELD_STATES, SETTLED, charger_state, epoch, from_environment, partition_chargers, throttling_actions
 
 CSS = '''
 body.cr { background:#09090b; color:#e4e4e7; }
@@ -80,7 +80,9 @@ body.cr { background:#09090b; color:#e4e4e7; }
 @media(prefers-reduced-motion:reduce) { .cr-arrow { animation:none; } }
 .cr-pill { display:inline-block; padding:1px 9px; border-radius:999px; font-size:12px; font-weight:700; }
 .cr-log { display:flex; flex-direction:column; gap:6px; overflow:auto; }
-.cr-log-row { background:#09090b; border-radius:6px; padding:7px 10px; font-size:13px; line-height:1.35; }
+.cr-log-row { background:#09090b; border-radius:6px; padding:7px 10px; font-size:13px; line-height:1.35; width:100%; }
+.cr-log-row.click { cursor:pointer; } .cr-log-row.click:hover { background:#27272a; }
+.cr-chip { display:inline-flex; align-items:center; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:600; background:#27272a; color:#fbbf24; border:1px solid #3f3f46; white-space:nowrap; }
 .cr-dock { background:#18181b; border-top:1px solid #27272a; color:#e4e4e7; }
 .cr-feed td, .cr-feed th { padding:5px 8px; font-size:13px; text-align:left; border-bottom:1px solid #27272a; }
 .cr-feed td { white-space:nowrap; }
@@ -120,17 +122,23 @@ KPI_ORDER = (('load', 'Active load'), ('throttled', 'Throttled EVs'), ('peak', '
              ('energy', 'Energy shifted'), ('fresh', 'Output freshness'))
 
 
-def kpi_tiles(summary, scalars, actions, business, api_down=False):
+def kpi_tiles(summary, scalars, actions, business, api_down=False, overloads=0, spared=None, active_controllable=None):
     """The five header tiles as plain data. kW is power, kWh is energy: the units are fixed per tile."""
     held = sum(int(a.get('acknowledged_device_count') or 0) for a in actions if a.get('status') in COUNTED)
     totals, age = summary['totals'], scalars.get('output_age_ms')
+    controllable = active_controllable if active_controllable is not None else scalars.get('controllable')
+    throttled_sub = ('actions API unreachable, last good value' if api_down else
+                     f'under confirmed limit · {spared} priority-spared' if spared else
+                     'chargers under a confirmed limit')
+    peak_sub = ('actions API unreachable, frozen' if api_down else
+                f'${fmt(business["dollars"])} illustrative @ ${DEMAND_CHARGE:g}/kW-month' + (f' · <span style="white-space:nowrap">{overloads} shaved</span>' if overloads else ''))
     return [
         dict(key='load', title='Active load', value=fmt(totals['net']) if summary['count'] else '–', unit='kW',
              sub=f'{fmt(summary["utilization"], 0)}% of {fmt(totals["capacity"])} kW capacity' if summary['count'] else 'waiting for data'),
-        dict(key='throttled', title='Throttled EVs', value=f'{held}/{fmt(scalars.get("controllable"))}', unit='',
-             sub='actions API unreachable, last good value' if api_down else 'chargers under a confirmed limit'),
+        dict(key='throttled', title='Throttled EVs', value=f'{held}/{fmt(controllable)}', unit='',
+             sub=throttled_sub),
         dict(key='peak', title='Peak avoided', value=fmt(business['peak_avoided_kw'], 1), unit='kW',
-             sub='actions API unreachable, frozen' if api_down else f'${fmt(business["dollars"])} illustrative @ ${DEMAND_CHARGE:g}/kW-month'),
+             sub=peak_sub),
         dict(key='energy', title='Energy shifted', value=fmt(business['kwh_shifted'], 1), unit='kWh', sub='actions API unreachable, frozen' if api_down else 'last hour, confirmed throttles'),
         dict(key='fresh', title='Output freshness', value='–' if age is None else fmt(age / 1000, 1), unit='s', sub='since the last result window'),
     ]
@@ -235,7 +243,7 @@ def saga_action(actions, tx, now=None):
     return None
 
 
-def saga_steps(action, trigger_pct=None, name=''):
+def saga_steps(action, trigger_pct=None, name='', spared=None):
     """The closed control loop for one transformer as a strip of seven steps (HTML, every dynamic value escaped).
 
     Overload, plan + outbox, dispatched (CDC), acks x/y, reduction confirmed, recovery monitoring, restored. A poll that
@@ -288,8 +296,38 @@ def saga_steps(action, trigger_pct=None, name=''):
         restore = 'restoring' if status == 'RESTORE_DISPATCHED' else 'restored'
         note = f'{tx}: {restore} without a confirmed reduction (compensation){fence}.'
     else:
-        note = f'{tx}: {escape(SHORT.get(status, status.replace("_", " ").lower()))}, {fmt(confirmed)} of {fmt(action.get("target_reduction_kw"))} kW confirmed{fence}.'
+        spared_note = f' · {int(spared)} priority-spared' if spared and status in SETTLED else ''
+        note = f'{tx}: {escape(SHORT.get(status, status.replace("_", " ").lower()))}, {fmt(confirmed)} of {fmt(action.get("target_reduction_kw"))} kW confirmed{spared_note}{fence}.'
     return f'<div class="cr-saga" role="list" aria-label="Control saga for {tx}">{"".join(cells)}</div><div class="cr-note">{note}</div>'
+
+
+INJECT_LABELS = dict(very_late='Delayed packets', out_of_order='Out of order', duplicates='Duplicates', cloud_cover='Cloud cover')
+
+
+def dock_countdowns(fleet_status):
+    """Live pill badges for active chaos injections and forced EV rushes from fleet /status."""
+    if not isinstance(fleet_status, dict):
+        return ''
+    pills = []
+    for tx, rem in sorted((fleet_status.get('overloads') or {}).items()):
+        if isinstance(rem, (int, float)) and rem > 0:
+            pills.append(f'<span class="cr-chip">{escape(str(tx))} rush · {round(rem)}s</span>')
+    for kind, rem in sorted((fleet_status.get('active') or {}).items()):
+        if isinstance(rem, (int, float)) and rem > 0:
+            pills.append(f'<span class="cr-chip">{escape(INJECT_LABELS.get(kind, str(kind)))} · {round(rem)}s</span>')
+    return ''.join(pills)
+
+
+def action_commands(action_id, chargers):
+    """Per-charger command outcomes matching `action_id`, ordered by priority then device ID."""
+    rows = []
+    for c in sorted(chargers, key=lambda x: (x.get('priority') is None, x.get('priority') or 0, x['id'])):
+        last = c.get('last')
+        if last and last.get('action_id') == action_id:
+            rows.append(dict(device=c['id'], tx=c['tx'], priority=c.get('priority'), outcome=last.get('outcome') or '?',
+                             rate=f'{fmt(last.get("previous"), 1)} → {fmt(last.get("applied"), 1)} kW',
+                             at=str(last.get('at') or '')[11:19] or '–'))
+    return rows
 
 
 def flow_html(summary, scalars, active):
@@ -443,8 +481,14 @@ def register():
         ui.add_css(CSS)
         ui.query('body').classes('cr')
         ui.colors(primary='#94a3b8')
-        state = {'selected': None, 'pinned': False, 'message': '', 'requested': None, 'reduced': False, 'compact': False, 'tab': TAB_OPS, 'tx_detail': None, 'signatures': {}, 'rush_manual': False, 'rush_lock': None}
+        state = {'selected': None, 'pinned': False, 'message': '', 'requested': None, 'reduced': False, 'compact': False, 'tab': TAB_OPS, 'tx_detail': None, 'signatures': {}, 'rush_manual': False, 'rush_lock': None, 'log_tx_only': False}
         charts_ = {}
+
+        with ui.dialog().props('transition-duration=0 aria-label="Action causal audit"') as audit, ui.card().classes('cr-card w-full').style('max-width:680px;background:#18181b;color:#e4e4e7;border:1px solid #3f3f46'):
+            with ui.row().classes('w-full items-center justify-between'):
+                audit_title = H('<h3>Action causal audit</h3>')
+                ui.button('Close audit', icon='close', on_click=audit.close).props('flat dense no-caps color=info')
+            audit_body = ui.column().classes('w-full gap-2')
 
         with ui.header().classes('items-center justify-between px-5 py-2'):
             with ui.row().classes('items-center gap-3'):
@@ -477,7 +521,7 @@ def register():
                             with ui.element('div').classes('cr-card'):
                                 with ui.row().classes('items-center justify-between w-full no-wrap'):
                                     H('<h3>Closed-loop topology</h3>')
-                                    H('<span class="muted cr-hint">click a transformer · <b style="color:#22d3ee">telemetry</b> · <b style="color:#fbbf24">commands</b> · <b style="color:#34d399">acks</b></span>')
+                                    H('<span class="muted cr-hint">click a transformer · <b style="color:#22d3ee">telemetry</b> · <b style="color:#fbbf24">commands / caps</b> · <b style="color:#34d399">acks</b></span>')
                                     all_link = ui.button('View all 25 transformers →', on_click=lambda: tabs.set_value(TAB_TX)).props('flat dense no-caps color=info').classes('text-sm cr-link')
                                 charts_['topology'] = ui.echart(charts.topology({}), on_point_click=lambda e: pick(e)).classes('w-full cr-topo')
                             with ui.element('div').classes('cr-card'):
@@ -491,9 +535,11 @@ def register():
                         with ui.element('div').classes('cr-col'):
                             with ui.element('div').classes('cr-card'):
                                 with ui.row().classes('items-center justify-between w-full no-wrap'):
-                                    H('<h3>Decision log</h3>')
+                                    with ui.row().classes('items-center gap-2 no-wrap'):
+                                        H('<h3>Decision log</h3>')
+                                        log_filter = ui.button('All heroes', on_click=lambda: toggle_log_filter()).props('flat dense no-caps color=info').classes('text-xs cr-link')
                                     behind = H('')
-                                feed = H('').classes('cr-log')
+                                feed = ui.column().classes('cr-log w-full')
                             with ui.element('div').classes('cr-card'):
                                 H('<h3>Fleet load and capacity, kW</h3>')
                                 charts_['load'] = ui.echart(charts.fleet_load([])).classes('w-full cr-fleet')
@@ -537,6 +583,8 @@ def register():
                             dev_priority = ui.select(['All'], value='All', label='Priority', on_change=lambda: refresh()).props('dense dark outlined').classes('w-32')
                             dev_state = ui.select([STATE_ALL, 'Throttled', 'Spared', 'Normal'], value=STATE_ALL, label='State', on_change=lambda: refresh()).props('dense dark outlined').classes('w-40')
                             dev_query = ui.input(placeholder='Search device', on_change=lambda: refresh()).props('dense dark outlined clearable aria-label="Search devices"').classes('w-48')
+                            show_stale = ui.checkbox('Show stale', value=False, on_change=lambda: refresh()).props('dense dark').classes('text-xs muted')
+                            show_stale.set_visibility(False)
                         charger_table = ui.table(columns=CHARGER_COLUMNS, rows=[], row_key='id', pagination=10).props('dark flat dense').classes('w-full')
                         charger_table.add_slot('body-cell-state', '<q-td :props="props" :class="\'st-\' + props.value">{{ props.value }}</q-td>')
                         charger_note = H('').classes('muted').style('font-size:12px;margin-top:6px')
@@ -582,6 +630,47 @@ def register():
                     cloud_cover = button
                     cloud_cover.set_visibility(False)
             message = ui.label('').classes('muted text-sm').props('aria-live=polite')
+            dock_active = H('').classes('flex items-center gap-2 flex-wrap')
+
+        async def open_audit(action):
+            tx = str(action.get('transformer_id', '?'))
+            status = str(action.get('status', '?'))
+            audit_title.set_content(f'<h3 style="margin:0">{escape(tx)} · {escape(status.replace("_", " "))}</h3>')
+            if not data.chargers:
+                await data.poll_devices(force=True)
+            pct = data.trigger_pct(action)
+            epoch_no = action.get('leader_epoch')
+            cmds = action_commands(action.get('action_id'), data.chargers)
+            rows_html = ''.join(
+                f'<tr><td>{escape(r["device"])}</td><td>P{escape(str(r["priority"]))}</td>'
+                f'<td>{escape(r["outcome"])}</td><td>{escape(r["rate"])}</td><td>{escape(r["at"])}</td></tr>'
+                for r in cmds
+            )
+            audit_body.clear()
+            with audit_body:
+                H(f'<div class="text-sm">{decision(action, pct)}</div>')
+                H(
+                    '<table class="cr-feed"><tr><th>Field</th><th>Value</th></tr>'
+                    f'<tr><td>Action ID</td><td class="muted">{escape(str(action.get("action_id", "–")))}</td></tr>'
+                    f'<tr><td>Trigger window</td><td class="muted">{escape(str(action.get("trigger_window_id", "–")))}'
+                    f' (rev {fmt(action.get("trigger_revision"))})'
+                    + ('' if pct is None else f' · {fmt(pct, 1)} % load') + '</td></tr>'
+                    f'<tr><td>Leader epoch</td><td class="muted">{escape(str(epoch_no if epoch_no is not None else "–"))}</td></tr>'
+                    f'<tr><td>Confirmed / target</td><td class="muted">{fmt(action.get("confirmed_reduction_kw"), 1)} / {fmt(action.get("target_reduction_kw"), 1)} kW'
+                    f' · acked {fmt(action.get("acknowledged_device_count"))} / {fmt(action.get("selected_device_count"))}</td></tr>'
+                    f'<tr><td>Reason</td><td class="muted">{escape(str(action.get("reason") or "–"))}</td></tr></table>'
+                )
+                if rows_html:
+                    H('<h3 style="margin-top:6px">Charger command outcomes</h3>'
+                      '<table class="cr-feed"><tr><th>Charger</th><th>Priority</th><th>Outcome</th><th>Rate change</th><th>Result UTC</th></tr>'
+                      f'{rows_html}</table>')
+                else:
+                    H('<div class="muted text-xs">Per-charger command history is retained while the charger holds its latest command from this action.</div>')
+            audit.open()
+
+        def toggle_log_filter():
+            state['log_tx_only'] = not state['log_tx_only']
+            refresh()
 
         async def ensure(tx):
             """Fetch the load history of `tx` now (shared, rate limited in FleetData) and redraw if it is still shown."""
@@ -624,6 +713,7 @@ def register():
                 return False
             message.set_text(f'Sent: {label}.')
             ui.notify(f'{label} accepted. {hint}'.strip(), type='positive', position='bottom-right')
+            refresh()
             return True
 
         async def rush(tx):
@@ -680,27 +770,34 @@ def register():
         def refresh_devices():
             data.watch_devices()           # renewed on every tick: the charger list is only fetched while this view is open
             sc = data.scalars
+            active_c, legacy_stale = partition_chargers(data.chargers)
+            show_stale.set_visibility(bool(legacy_stale))
+            if legacy_stale:
+                show_stale.set_text(f'Show stale ({len(legacy_stale)})')
+            pool = data.chargers if show_stale.value or not legacy_stale else active_c
             monitored = None if sc.get('devices') is None or sc.get('controllable') is None else sc['devices'] - sc['controllable']
-            inventory_note.set_content(f'{fmt(monitored)} monitor-only devices are aggregated per transformer; {fmt(sc.get("controllable"))} controllable EV chargers are tracked individually below.')
+            inventory_note.set_content(f'{fmt(monitored)} monitor-only devices are aggregated per transformer; {fmt(len(active_c) if active_c else sc.get("controllable"))} controllable EV chargers are tracked individually below.')
             rows = inventory_rows(data.tx)
             if changed(state['signatures'], 'inventory', rows):
                 inventory_table.update_rows(rows, clear_selection=False)
-            for select, wanted in ((dev_tx, ['All'] + sorted({c['tx'] for c in data.chargers})),
-                                   (dev_priority, ['All'] + [str(p) for p in sorted({c['priority'] for c in data.chargers if c['priority'] is not None})])):
+            for select, wanted in ((dev_tx, ['All'] + sorted({c['tx'] for c in pool})),
+                                   (dev_priority, ['All'] + [str(p) for p in sorted({c['priority'] for c in pool if c['priority'] is not None})])):
                 if list(select.options) != wanted:
                     select.set_options(wanted, value=select.value if select.value in wanted else 'All')
-            counts = charger_counts(data.chargers, data.actions)
-            charger_counts_html.set_content(' · '.join(f'{k} <b>{v}</b>' for k, v in counts.items()) + f' · {len(data.chargers)} chargers' +
+            counts = charger_counts(pool, data.actions)
+            charger_counts_html.set_content(' · '.join(f'{k} <b>{v}</b>' for k, v in counts.items()) + f' · {len(pool)} chargers' +
                                             ('' if 'devices' not in data.errors else ' · <span style="color:#f87171">list unavailable</span>'))
-            rows = charger_rows(data.chargers, data.actions, dev_tx.value, dev_priority.value, dev_state.value, dev_query.value or '')
+            rows = charger_rows(pool, data.actions, dev_tx.value, dev_priority.value, dev_state.value, dev_query.value or '')
             if changed(state['signatures'], 'chargers', rows):
                 charger_table.update_rows(rows, clear_selection=False)
             charger_note.set_content('<b>Spared</b>: the transformer is being throttled and this charger is online, charging and controllable, '
                                     'but received no throttle command, so its priority and departure time protected it. '
-                                    f'Showing {len(rows)} of {len(data.chargers)}.')
+                                    f'Showing {len(rows)} of {len(pool)}.')
 
         def refresh():
             cloud_cover.set_visibility(bool(data.unmanaged_history))
+            if state['tab'] == TAB_OPS and any(a.get('status') in SETTLED for a in data.actions):
+                data.watch_devices()
             s, sc = data.summary(), data.scalars
             totals, now = s['totals'], datetime.now(timezone.utc)
             age = data.age()
@@ -717,8 +814,12 @@ def register():
             clock.set_text(now.strftime('%Y-%m-%d %H:%M:%S UTC'))
             hist, pipe = list(data.fleet_history), list(data.pipeline_history)
 
+            active_c, _ = partition_chargers(data.chargers)
+            counts_all = charger_counts(active_c, data.actions) if active_c else None
             active = [a for a in data.actions if a['status'] not in ('COMPLETED',)]
-            for t in kpi_tiles(s, sc, data.actions, data.kpis(), api_down):
+            for t in kpi_tiles(s, sc, data.actions, data.kpis(), api_down, overloads=data.overloads_shaved(),
+                               spared=counts_all['Spared'] if counts_all else None,
+                               active_controllable=len(active_c) if active_c else None):
                 kpis[t['key']]['value'].set_content(tile_value(t))
                 kpis[t['key']]['sub'].set_content(t['sub'])
             kpis['load']['spark'].options.clear()
@@ -726,7 +827,9 @@ def register():
             kpis['load']['spark'].update()
 
             flow.set_content(flow_html(s, sc, len(active)))
-            charts_['load'].options.clear(); charts_['load'].options.update(charts.fleet_load(hist)); charts_['load'].update()
+            fleet_opt = charts.fleet_load(hist, list(data.fleet_unmanaged) or None)
+            if changed(state['signatures'], 'load', fleet_opt):
+                charts_['load'].options.clear(); charts_['load'].options.update(fleet_opt); charts_['load'].update()
             names = sorted(data.tx)
             if not state['pinned']:
                 incident = next((n for n in names if data.tx[n]['incident'] or data.tx[n]['band'] == 'critical'), None)
@@ -753,11 +856,27 @@ def register():
             if changed(state['signatures'], 'detail', detail):
                 charts_['detail'].options.clear(); charts_['detail'].options.update(detail); charts_['detail'].update()
             pending = saga_action(data.actions, selected)
-            saga.set_content(saga_steps(pending, data.trigger_pct(pending) if pending else None, selected or ''))
+            tx_spared = charger_counts([c for c in active_c if c['tx'] == selected], data.actions)['Spared'] if active_c and selected else None
+            saga.set_content(saga_steps(pending, data.trigger_pct(pending) if pending else None, selected or '', spared=tx_spared))
             all_link.set_text(f'View all {len(data.tx) or 25} transformers →')
-            feed.set_content(decision_log(data.actions, data.trigger_pct))
+            filter_tx = selected if state['log_tx_only'] and selected else None
+            log_filter.set_text(f'{filter_tx} only' if filter_tx else 'All heroes')
+            log_actions = [a for a in data.actions if not filter_tx or a.get('transformer_id') == filter_tx][:12]
+            feed_rows = [(a.get('action_id'), a.get('status'), a.get('confirmed_reduction_kw'), a.get('acknowledged_device_count'), data.trigger_pct(a)) for a in log_actions]
+            if changed(state['signatures'], 'feed', (filter_tx, feed_rows)):
+                feed.clear()
+                with feed:
+                    if not log_actions:
+                        H('<div class="muted">No actions yet: the fleet raises an incident every few minutes.</div>')
+                    for a in log_actions:
+                        color = STATUS_COLORS.get(a.get('status'), '#a1a1aa')
+                        row = ui.element('div').classes('cr-log-row click').style(f'border-left:3px solid {color}').props('role=button tabindex=0 title="Click for causal audit"')
+                        row.on('click', lambda _, act=a: background_tasks.create(open_audit(act)))
+                        with row:
+                            H(decision(a, data.trigger_pct(a)))
             behind.set_content('' if data.actions_freshness in (None, 'FRESH') else
                                f'<span class="cr-behind">feed {escape(str(data.actions_freshness).lower())}: projection behind</span>')
+            dock_active.set_content(dock_countdowns(data.fleet_status))
             if state['tab'] == TAB_TX:
                 refresh_transformers()
             elif state['tab'] == TAB_DEV:
@@ -791,7 +910,9 @@ def register():
             p_text = ' · '.join(f'P{escape(str(p))}: {fmt(data.partition_rate.get(p), 1)}/s (lag {fmt(data.partition_lag.get(p))})' for p in p_ids)
             s_text = ' · '.join(f'S{escape(str(k))}: {fmt(data.subtask_rate[k], 1)}/s' for k in sorted(data.subtask_rate))
             partitions.set_content(('<b>Partitions (key = transformer_id):</b> ' + p_text if p_text else 'Partitions: –')
-                                   + ('<br><b>Flink subtasks:</b> ' + s_text if s_text else ''))
+                                   + ('<br><b>Flink subtasks:</b> ' + s_text if s_text else '')
+                                   + '<br><b>Loop SLA:</b> 5 s Flink windows · 10 s watermark target · current freshness '
+                                   + fmt(None if sc.get('output_age_ms') is None else sc['output_age_ms'] / 1000, 1) + ' s')
 
         tabs.on_value_change(on_tab)
         try:
