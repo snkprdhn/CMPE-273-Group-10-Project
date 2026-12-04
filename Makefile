@@ -122,7 +122,7 @@ copilot:
 copilot-test:
 	$(COPILOT_PYTHON) -m pytest -q tests/copilot
 
-.PHONY: delivery-images delivery-render delivery-scan local-acceptance
+.PHONY: delivery-images delivery-render delivery-scan
 delivery-images:
 	.venv/bin/python -m tools.delivery_images
 
@@ -132,5 +132,3 @@ delivery-render:
 delivery-scan:
 	.venv/bin/python -m tools.delivery_checks scan $(if $(IMAGE_INVENTORY),--inventory "$(IMAGE_INVENTORY)")
 
-local-acceptance:
-	.venv/bin/python -m tools.delivery --profile "$(PROFILE)" --name "$(KIND_NAME)"

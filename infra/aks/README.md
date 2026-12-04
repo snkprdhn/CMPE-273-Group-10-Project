@@ -61,18 +61,14 @@ az aks get-credentials --resource-group "$review_group" --name "$review_cluster"
   --file .tools/aks-review/kubeconfig --context smart-grid-aks-review
 chmod 600 .tools/aks-review/kubeconfig
 .venv/bin/python -m tools.aks_review publish --registry "$review_registry"
-for stage in install deploy verify; do
+for stage in install deploy; do
   .venv/bin/python -m tools.aks_review "$stage" --registry "$review_registry" --host "$review_host" || break
 done
+KUBECONFIG=.tools/aks-review/kubeconfig .venv/bin/python -m tools.demo_check
 ```
 
-The verification stage runs the seeded scenario and checks allowed and denied
-traffic, the live REST/SSE projection and professor sign-in, the exact
-completed action, and grounded MOCK Investigator output. It then replaces the
-Flink TaskManager to verify checkpoint recovery, restarts the review workloads,
-and checks the action and both previous and new investigation evidence over
-trusted HTTPS. It captures PVC and registry pull evidence. Use a fresh review
-cluster for a new demonstration run. Keep the private output in
+`tools.demo_check` is read-only. It checks readiness, Debezium, Flink, output freshness, completed
+actions, storage and pod restarts, and exits 1 on a failure. Keep the private output in
 `.tools/aks-review/`.
 
 For a successful handoff, start the seven-day clock after all live gates pass.

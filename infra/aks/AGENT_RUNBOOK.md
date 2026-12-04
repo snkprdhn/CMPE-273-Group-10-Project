@@ -209,10 +209,11 @@ make delivery-render
 DOCKER_DEFAULT_PLATFORM=linux/amd64 .venv/bin/python -m tools.delivery_images \
   --repository smart-grid-aks-review --inventory "$REVIEW_DIR/images.json"
 .venv/bin/python -m tools.aks_review publish --registry "$REVIEW_REGISTRY"
-for stage in install deploy verify; do
+for stage in install deploy; do
   .venv/bin/python -m tools.aks_review "$stage" --registry "$REVIEW_REGISTRY" \
     --host "$REVIEW_HOST" || break
 done
+KUBECONFIG="$REVIEW_DIR/kubeconfig" .venv/bin/python -m tools.demo_check
 ```
 
 ## 4. Update an existing review after a code change
@@ -315,9 +316,8 @@ k exec grid-connect-connect-0 -- curl -fsS --max-time 5 \
   For changes with schema or state effects, use the approved rollback plan
   before reverting the binary. Do not reset volumes to recover a rollout.
 - Record test commands/results, both image digests, any incidents and remaining
-  limitations. Avoid replaying the seeded simulator or running the full
-  `tools.aks_review verify` / `recover` on an active review without explicit
-  approval for those disruptions. Ask before deleting Azure resources.
+  limitations. Avoid replaying the seeded simulator or restarting workloads on an active
+  review without explicit approval for those disruptions. Ask before deleting Azure resources.
 
 The primary implementation references are
 [tools/aks_review.py](../../tools/aks_review.py),

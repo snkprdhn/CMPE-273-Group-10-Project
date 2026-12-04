@@ -174,20 +174,11 @@ Calico/CoreDNS and PVC status first. Retry the failed install/deploy stage
 after its dependency is healthy. Once the simulator Job exists, preserve
 its report and use a fresh name to replay the scenario. Use
 `make kind-stop` for retention and `make kind-reset CONFIRM="$KIND_NAME"`
-to discard the named node and remove only its rehearsal tags after export.
+to discard the named node and remove only its rehearsal tags.
 
 ## Recovery drills
 
 Use the exact checkout, kind name and kubeconfig that created the cluster. `grid_kubeconfig=".tools/${KIND_NAME#smart-grid-}.kubeconfig"`.
-
-**PostgreSQL export and restore.** The acceptance runner exports the four databases after the scenario: Registry (assignments, capabilities), control (saga, inbox, outbox, fencing epochs, the gateway's effects), Keycloak (realm, users) and the projection. Take a separate export and verify it in scratch databases with a new run ID:
-
-```sh
-.venv/bin/python -m tools.delivery_backup export --name "$KIND_NAME" --run export01
-.venv/bin/python -m tools.delivery_backup restore-drill --name "$KIND_NAME" --run export01
-```
-
-Each private custom-format archive is consistent within its database. For a coordinated offline export quiesce writes first (simulations, Action, Connect, projection, Keycloak) and keep PostgreSQL running. The files and a SHA-256 manifest are under `.tools/<name>/`. The drill checks every checksum before connecting, restores into restricted scratch databases, compares each COPY row and sequence value against the archive, and drops the scratch databases.
 
 **Projection views.** Rebuild the views in place from the journal:
 

@@ -23,17 +23,17 @@ export KIND_NAME=smart-grid-kind-dev-demo01
 make kind-create
 make kind-install
 make kind-deploy
-make local-acceptance
+make kind-smoke
 make kind-inspect
 make kind-open-ui
 ```
 
-Open [GridBalance](http://127.0.0.1:18086). Sign in as `operator` with the password in `.tools/kind-dev-demo01/local.json`. Open **Alerts & actions**, select the completed action, and choose **Investigate action**. The one-shot scenario runs under `make local-acceptance`. Scenario and policy writes in the live console return 503.
+Open [GridBalance](http://127.0.0.1:18086). Sign in as `operator` with the password in `.tools/kind-dev-demo01/local.json`. Open **Alerts & actions**, select the completed action, and choose **Investigate action**. The one-shot overload scenario runs under `make kind-smoke`. Scenario and policy writes in the live console return 503.
 Once the simulator stops reporting, the dashboard can mark current telemetry stale while retaining the completed action and its history.
 
-Acceptance checks the closed loop, duplicate-safe effects, projection replay, live REST/SSE and browser sign-in, NetworkPolicy and RBAC, grounded mock investigation, Flink TaskManager recovery, PostgreSQL export and restore, and a correlated SQL timeout incident. Results and screenshots are under `.tools/kind-dev-demo01/`. Keep that directory private. The [master guide](docs/MASTER_GUIDE.md) explain what to show and where to find it. The [implementation status](docs/implementation/IMPLEMENTATION_STATUS.md) records what ran and any open gates.
+`make kind-smoke` runs the seeded overload and checks the closed loop, duplicate-safe effects, projection replay, live REST/SSE and browser sign-in, NetworkPolicy and RBAC. Results and screenshots are under `.tools/kind-dev-demo01/`. Keep that directory private. The [master guide](docs/MASTER_GUIDE.md) explains what to show. The [implementation status](docs/implementation/IMPLEMENTATION_STATUS.md) records what ran.
 
-Press Ctrl+C to close the UI port-forward. Stop the cluster to retain its storage, or reset after keeping the evidence and backups you need.
+Press Ctrl+C to close the UI port-forward. Stop the cluster to retain its storage, or reset it after keeping the evidence you need.
 
 ```sh
 make kind-stop
@@ -52,4 +52,4 @@ Reset deletes the named node and its PVCs, removes the rehearsal's image tags, a
 
 The hosted demo runs on one AKS review cluster. The [AKS runbook](infra/aks/AGENT_RUNBOOK.md) covers rollout by image digest, checks and rollback.
 
-The demo uses synthetic devices. Real utility equipment and external model calls are out of scope. The [measured load report](docs/testing/LOAD_TEST_REPORT.md) retains the failed concurrent experiment and its corrected standalone HTTP baseline.
+The demo uses synthetic devices. Real utility equipment and external model calls are out of scope.

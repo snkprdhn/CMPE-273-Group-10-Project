@@ -307,7 +307,7 @@ Open item: `tools.demo_check` reports the slot's lag and WAL size but not its `w
 
 ### Local recovery
 
-PostgreSQL export and restore drill: `tools.delivery_backup export|restore-drill`. Rebuild the projection views in place: `kubectl exec deploy/projection -- /opt/venv/bin/python -m projection rebuild` (takes the store lock, keeps the journal and source positions, rotates the SSE generation). Flink recovery from a TaskManager kill uses the checkpoint on the PVC. Step by step: [recovery drills](../infra/kind/README.md#recovery-drills).
+Rebuild the projection views in place: `kubectl exec deploy/projection -- /opt/venv/bin/python -m projection rebuild` (takes the store lock, keeps the journal and source positions, rotates the SSE generation). Flink recovery from a TaskManager kill uses the checkpoint on the PVC. Step by step: [recovery drills](../infra/kind/README.md#recovery-drills).
 
 ### Diagnosing an incident
 
@@ -360,7 +360,7 @@ Prerequisites: Docker Desktop on Apple Silicon (8 CPUs, 10 GiB, built-in Kuberne
 ```sh
 export KIND_NAME=smart-grid-kind-dev-demo01
 make kind-create && make kind-install && make kind-deploy
-make local-acceptance          # one-shot overload, throttle, restore, replay, recovery
+make kind-smoke                # one-shot overload, throttle, restore and replay
 make kind-open-ui              # http://127.0.0.1:18086
 make kind-stop                 # keeps volumes
 make kind-reset CONFIRM="$KIND_NAME"   # deletes the cluster and PVCs
@@ -381,7 +381,7 @@ copilot/        read-only Investigator
 observability/  telemetry helpers, Grafana dashboards in code
 schemas/        v1 contracts (generated bundle, never edited by hand)
 infra/          kind, AKS, compose, observability, Connect
-tools/          kind, delivery, AKS rollout, load and check scripts
+tools/          kind, image build, AKS rollout and check scripts
 tests/          one folder per component, plus contracts and tooling
 docs/           this guide, contracts, ADRs, version matrix, status
 ```
@@ -397,7 +397,6 @@ Boundaries: `devices`, `aggregation`, `action` and `projection` do not import ea
 | What ran, when, with what result | [Implementation status](implementation/IMPLEMENTATION_STATUS.md) |
 | Pinned versions | [Version matrix](implementation/VERSION_MATRIX.md) |
 | Machine setup | [Local prerequisites](implementation/LOCAL_PREREQUISITES.md) |
-| Measured local load | [Load test report](testing/LOAD_TEST_REPORT.md) |
 | AKS rollout, quota and rollback | [AKS runbook](../infra/aks/AGENT_RUNBOOK.md), [AKS README](../infra/aks/README.md) |
 | kind profiles and recovery | [kind README](../infra/kind/README.md) |
 | Component runbooks | [devices](../devices/README.md), [aggregation](../aggregation/README.md), [action](../action/README.md), [projection](../projection/README.md), [dashboard](../dashboard/README.md), [identity](../identity/README.md), [Investigator](../copilot/README.md), [observability](../infra/observability/README.md) |
