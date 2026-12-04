@@ -94,8 +94,8 @@ flowchart LR
   the edge has a public service. Kafka, PostgreSQL, Flink, API, monitoring
   and Keycloak administration are private.
 - The `grid-ssd` CSI StorageClass uses Standard SSD and Retain. Platform
-  claims hold PostgreSQL, Kafka, Flink checkpoints, Investigator SQLite audit
-  and Caddy TLS. Kafka keeps a rolling three hours (size capped, 8 GiB volume); Investigator evidence has nine-day retention.
+  claims hold PostgreSQL (`data-postgres-0`, expanded to `8Gi` on 2026-12-01), Kafka, Flink checkpoints, Investigator SQLite audit
+  and Caddy TLS. Kafka keeps a rolling three hours (size capped, 8 GiB volume); Investigator evidence has nine-day retention; PostgreSQL `ConfigMap/postgres` caps WAL (`wal_keep_size = 0`, `max_wal_size = 512MB`, `max_slot_wal_keep_size = 768MB`), while Registry (`6` h / `256` MiB), Gateway (`24` h / `64` MiB), Action (`3`–`24` h / `512` MiB), and Projection (`15` m–`24` h / `256` MiB) prune expired rows and flush at high-watermark.
 - Kustomize inheritance is
   [AKS](kustomization.yaml) → [hosted](../hosted/kustomization.yaml) →
   [kind dev](../kind/dev/kustomization.yaml) → [kind base](../kind/base/kustomization.yaml).
@@ -116,6 +116,8 @@ checkpoint disk is ReadWriteOnce.
 | Grafana | `https://<host>/grafana/` | Anonymous Viewer, five dashboards from `observability/demo_dashboards.py`, route in [edge.yaml](edge.yaml). |
 | Action scope | `CONTROL_TRANSFORMERS`, `ACTION_AUTO_COMPENSATE` | Held plans are retried with approved compensation. |
 | Projection scope | `PROJECTION_SCOPE=context` | Managed inventory only. Add transformers with `tools.fleet_context` and `projection.live_context` (about 24 chargers per Registry call). |
+
+The pending projection split uses a newly built `api` image digest for both containers in `Deployment/projection`. Save the previous single-container Deployment template and image digest for rollback. The control group retains `integration-kind.projection`. The `integration-kind.projection-telemetry` group handles raw readings. Both use the existing SQL checkpoints. Preserve the Deployment's `Recreate` strategy through rollout and rollback. Before deploying the dashboard, verify both projection containers are ready and inspect fresh `/actions` and `/loads` data and per-topic lag. Old raw telemetry offsets in the control group may appear in Kafka exporter data until they expire.
 
 Build and roll out a code change with source-only layers over the published digests (no emulated dependency build):
 

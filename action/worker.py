@@ -13,6 +13,7 @@ from jsonschema.exceptions import ValidationError
 from observability import setup, boundary, leader, log
 
 from action.control import Conflict, Control
+from action.domain import bounded_float
 from action.fixtures import FakeRegistry
 from action.leadership import Leadership, Lease
 from action.registry import Registry
@@ -36,6 +37,7 @@ def main():
     scope = frozenset(t for t in os.getenv('CONTROL_TRANSFORMERS', '').split(',') if t)
     # Unattended deployments (the live demo) release plans held for review after a restart or timeout.
     auto_compensate = os.getenv('ACTION_AUTO_COMPENSATE') == '1'
+    prune_interval = bounded_float(os.getenv('ACTION_PRUNE_INTERVAL_SECONDS'), 300.0)
     try:
         if 'CONTROL_SNAPSHOTS' in os.environ:
             with open(os.environ['CONTROL_SNAPSHOTS']) as source:
@@ -53,6 +55,8 @@ def main():
             leader(True)
             epoch = authority.activate()
             control = Control(dsn, registry, epoch, authority, publish_alerts=isinstance(registry, Registry))
+            if hasattr(control, 'migrate') and 'CONTROL_SNAPSHOTS' not in os.environ:
+                control.migrate()
             control.reconcile(datetime.now(timezone.utc))
             consumer = Consumer({'bootstrap.servers': os.getenv('KAFKA_BOOTSTRAP', '127.0.0.1:19092'),
                 'group.id': prefix + 'action.control.v1', 'enable.auto.commit': False,
@@ -66,6 +70,7 @@ def main():
             pending, commit_at = 0, time.monotonic() + .5
             telemetry_seen = rejected = 0
             compensate_at = 0
+            prune_at = time.monotonic() + min(60.0, prune_interval)
             while not stop.is_set():
                 # Keep transport/SQL leadership checks off the per-reading hot path.
                 # Control transactions still verify the live Lease and durable epoch.
@@ -75,9 +80,10 @@ def main():
                         break
                     authority.activate()
                     renew_at = time.monotonic() + getattr(lease, 'duration', 15) / 3
+                drained = 0
                 message = consumer.poll(.2)
                 now = datetime.now(timezone.utc)
-                if message is not None:
+                while message is not None:
                     if message.error():
                         raise RuntimeError(str(message.error()))
                     if len(message.value()) > 65536:
@@ -123,6 +129,12 @@ def main():
                             # A crash before this bounded batch commits causes safe replay.
                             consumer.store_offsets(message=message)
                             pending += 1
+                    drained += 1
+                    if (drained >= 64 or pending >= 100 or stop.is_set()
+                            or time.monotonic() >= tick_at or time.monotonic() >= renew_at):
+                        break
+                    message = consumer.poll(0.0)
+                    now = datetime.now(timezone.utc)
                 if pending and (pending >= 100 or time.monotonic() >= commit_at):
                     consumer.commit(asynchronous=False)
                     pending, commit_at = 0, time.monotonic() + .5
@@ -132,6 +144,16 @@ def main():
                     if auto_compensate and time.monotonic() >= compensate_at:
                         control.compensate(now)
                         compensate_at = time.monotonic() + 5
+                if hasattr(control, 'prune') and time.monotonic() >= prune_at:
+                    try:
+                        res = control.prune(now, async_vacuum=True) if isinstance(registry, Registry) else control.prune(now)
+                        delay = 1 if isinstance(res, dict) and res.get('more') else prune_interval
+                    except Conflict:
+                        raise
+                    except Exception as exc:
+                        log('ACTION_PRUNE_ERROR', error_category=type(exc).__name__)
+                        delay = prune_interval
+                    prune_at = time.monotonic() + delay
                 if health is not None:
                     health.touch()
             break  # a lost incarnation exits; restart with a fresh identity
@@ -145,8 +167,12 @@ def main():
                 if consumer is not None:
                     consumer.close()
             finally:
-                if isinstance(registry, Registry):
-                    registry.close()
+                try:
+                    if hasattr(control, 'close'):
+                        control.close()
+                finally:
+                    if isinstance(registry, Registry):
+                        registry.close()
 
 
 if __name__ == '__main__':

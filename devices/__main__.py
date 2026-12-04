@@ -71,6 +71,17 @@ def main():
         stopped = threading.Event()
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, lambda *_: stopped.set())
+
+        def maintain():
+            wait = min(15.0, registry.prune_interval_seconds)
+            while not stopped.wait(wait):
+                wait = registry.prune_interval_seconds
+                try:
+                    registry.prune_operations()
+                except Exception as exc:
+                    log('REGISTRY_PRUNE_ERROR', error_category=type(exc).__name__)
+
+        threading.Thread(target=maintain, daemon=True).start()
         log('REGISTRY_STARTED')
         stopped.wait()
         server.stop(2).wait()

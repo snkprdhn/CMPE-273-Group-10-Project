@@ -5,6 +5,8 @@ from datetime import timedelta
 from functools import wraps
 import hmac
 import json
+import math
+import os
 import sys
 import random
 import time
@@ -16,7 +18,7 @@ from observability import boundary, headers, traced
 import psycopg
 from psycopg.types.json import Jsonb
 
-from devices.common import ROOT, instant, log, METRICS, stamp, utc, validate
+from devices.common import bounded_float, ROOT, instant, log, METRICS, stamp, utc, validate
 
 # Only the canonical generator writes these files (make bindings).
 sys.path.insert(0, str(ROOT / '.tools/generated'))
@@ -107,6 +109,9 @@ class Registry(rpc.DeviceRegistryServicer):
                 or len(set(tokens.values())) != len(tokens)):
             raise ValueError('nonempty identity tokens and >=16-byte cursor key required')
         self.dsn, self.tokens, self.cursor_key = dsn, tokens, cursor_key.encode()
+        self.operation_ttl_hours = bounded_float(os.getenv('REGISTRY_OPERATION_TTL_HOURS'), 6.0)
+        self.flush_mb = bounded_float(os.getenv('REGISTRY_FLUSH_MB'), 256.0, allow_zero=True)
+        self.prune_interval_seconds = bounded_float(os.getenv('REGISTRY_PRUNE_INTERVAL_SECONDS'), 60.0)
 
     def migrate(self):
         with psycopg.connect(self.dsn, connect_timeout=2) as db:
@@ -115,7 +120,10 @@ class Registry(rpc.DeviceRegistryServicer):
                 id TEXT PRIMARY KEY, registered JSONB NOT NULL,
                 device JSONB NOT NULL, seen TIMESTAMPTZ NOT NULL)''')
             db.execute('''CREATE TABLE IF NOT EXISTS operations (
-                id TEXT PRIMARY KEY, request BYTEA NOT NULL, response BYTEA NOT NULL)''')
+                id TEXT PRIMARY KEY, request BYTEA NOT NULL, response BYTEA NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT now())''')
+            db.execute('ALTER TABLE operations ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now()')
+            db.execute('CREATE INDEX IF NOT EXISTS operations_created_at_idx ON operations (created_at)')
 
     def ready(self):
         with psycopg.connect(self.dsn, connect_timeout=1, options='-c statement_timeout=500') as db:
@@ -139,10 +147,56 @@ class Registry(rpc.DeviceRegistryServicer):
             reject('ALREADY_EXISTS', 'operation ID conflict')
         return encoded, pb.Device.FromString(bytes(old[1])) if old else None
 
-    def record(self, db, request, encoded, result):
-        db.execute('INSERT INTO operations VALUES (%s,%s,%s)',
-                   (request.operation_id, encoded, result.SerializeToString()))
+    def record(self, db, request, encoded, result, now=None):
+        db.execute('INSERT INTO operations(id,request,response,created_at) VALUES (%s,%s,%s,%s)',
+                   (request.operation_id, encoded, result.SerializeToString(), now or utc()))
         return result
+
+    def _delete_operations_until(self, cutoff, batch, max_batches):
+        deleted = 0
+        for _ in range(max_batches):
+            with psycopg.connect(self.dsn, connect_timeout=2,
+                                 options='-c statement_timeout=2000') as db:
+                count = db.execute(
+                    'DELETE FROM operations WHERE id IN '
+                    '(SELECT id FROM operations WHERE created_at < %s LIMIT %s)',
+                    (cutoff, batch)).rowcount
+            deleted += count
+            if count < batch:
+                break
+        return deleted
+
+    def prune_operations(self, now=None, ttl_hours=None, max_db_mb=None, grace_minutes=15, batch=5000, max_batches=20):
+        """Expire old operation-replay rows and flush/reclaim when DB exceeds the high-watermark."""
+        ttl = self.operation_ttl_hours if ttl_hours is None else float(ttl_hours)
+        limit_mb = self.flush_mb if max_db_mb is None else float(max_db_mb)
+        grace = float(grace_minutes)
+        if not math.isfinite(ttl) or ttl <= 0 or not math.isfinite(limit_mb) or limit_mb < 0 or not math.isfinite(grace) or grace < 0:
+            raise ValueError('invalid operation retention parameters')
+        if isinstance(batch, bool) or not isinstance(batch, int) or batch < 1 or isinstance(max_batches, bool) or not isinstance(max_batches, int) or max_batches < 1:
+            raise ValueError('batch and max_batches must be positive integers')
+        eval_now = now or utc()
+        deleted = self._delete_operations_until(eval_now - timedelta(hours=ttl), batch, max_batches)
+        flushed = truncated = False
+        limit_bytes = int(limit_mb * 1024 * 1024)
+        with psycopg.connect(self.dsn, connect_timeout=2) as db:
+            db_size = db.execute('SELECT pg_database_size(current_database())').fetchone()[0]
+        if limit_bytes > 0 and db_size >= limit_bytes:
+            flushed = True
+            log('REGISTRY_HIGH_WATERMARK_FLUSH', db_bytes=db_size, limit_bytes=limit_bytes)
+            deleted += self._delete_operations_until(eval_now - timedelta(minutes=grace), batch, max_batches)
+            with psycopg.connect(self.dsn, connect_timeout=2, autocommit=True) as db:
+                db.execute('VACUUM (ANALYZE) operations')
+                after = db.execute('SELECT pg_database_size(current_database())').fetchone()[0]
+                if after >= limit_bytes:
+                    db.execute('TRUNCATE operations')
+                    truncated = True
+                    after = db.execute('SELECT pg_database_size(current_database())').fetchone()[0]
+                    log('REGISTRY_OPERATIONS_TRUNCATED', db_bytes=after)
+        elif deleted >= batch:
+            with psycopg.connect(self.dsn, connect_timeout=2, autocommit=True) as db:
+                db.execute('VACUUM (ANALYZE) operations')
+        return {'deleted': deleted, 'flushed': flushed, 'truncated': truncated}
 
     @guarded(write=True)
     def RegisterDevice(self, request, db):

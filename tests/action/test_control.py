@@ -33,6 +33,7 @@ def control():
     try:
         yield service
     finally:
+        service.close()
         with psycopg.connect(DSN) as db:
             db.execute(sql.SQL('DROP SCHEMA {} CASCADE').format(sql.Identifier(schema)))
 
@@ -403,3 +404,43 @@ def test_compensation_restores_a_plan_held_for_review_and_retries_when_unanswere
     assert types.count('RESTORE') == 2 * len(plan['allocations'])      # the expired attempt stays as evidence
     ids = [c['event']['payload']['command_id'] for c in final['commands']]
     assert len(ids) == len(set(ids))
+
+
+def test_action_ttl_prune_preserves_active_and_flushes_high_watermark(control):
+    completed = replay(control, CASES[10])['actions'][0]
+    assert completed['status'] == 'COMPLETED'
+    hold_case = deepcopy(CASES[7])
+    for step in hold_case['steps']:
+        if step['op'] == 'load':
+            p = step['event']['payload']
+            p['transformer_id'] = 'tx-active'
+            p['window_id'] = identity(f"window/tx-active/{p['window_start']}/5")
+            step['event']['event_id'] = identity(f"load/{p['window_id']}/{p['revision']}")
+        elif step['op'] == 'result':
+            step['event']['payload']['transformer_id'] = 'tx-active'
+            step['event']['event_id'] = str(uuid4())
+        for snap in step.get('values', ()):
+            snap['device']['transformer_id'] = 'tx-active'
+            snap['device']['device_id'] = snap['device']['device_id'].replace('ev-', 'act-')
+    active = replay(control, hold_case)['actions'][0]
+    assert active['status'] == 'NEEDS_OPERATOR_REVIEW'
+
+    now = instant(completed['transition_time']) + timedelta(hours=30)
+    with pytest.raises(ValueError):
+        control.prune(now.replace(tzinfo=None))
+    with pytest.raises(ValueError):
+        control.prune(now, outbox_hours=0)
+    with pytest.raises(ValueError):
+        control.prune(now, batch=False)
+
+    pruned = control.prune(now, outbox_hours=3, inbox_hours=6, history_hours=24, max_db_mb=0)
+    assert pruned['outbox'] > 0 and pruned['inbox'] > 0 and pruned['windows'] > 0
+    assert pruned['plans'] == 1 and pruned['commands'] > 0 and pruned['flushed'] is False and pruned['more'] is False
+    remaining = control.inspect()
+    assert [a['id'] for a in remaining['actions']] == [active['id']]
+    assert remaining['inbox'] == 0 and remaining['outbox'] == []
+    assert set(remaining['transformers']) == {'tx-fixture', 'tx-active'}
+
+    flushed = control.prune(now, max_db_mb=0.0001)
+    assert flushed['flushed'] is True and flushed['more'] is False
+    assert [a['id'] for a in control.inspect()['actions']] == [active['id']]

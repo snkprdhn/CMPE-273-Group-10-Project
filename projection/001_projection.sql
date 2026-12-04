@@ -4,7 +4,8 @@ CREATE TABLE IF NOT EXISTS projection_meta (
     generation text NOT NULL, sequence bigint NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS projection_events (
-    event_id text PRIMARY KEY, topic text NOT NULL, event jsonb NOT NULL
+    event_id text PRIMARY KEY, topic text NOT NULL, event jsonb NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE TABLE IF NOT EXISTS projection_current (
     kind text NOT NULL, id text NOT NULL, ordering jsonb NOT NULL,
@@ -36,3 +37,7 @@ CREATE TABLE IF NOT EXISTS projection_operations (
 INSERT INTO projection_migrations VALUES (1) ON CONFLICT DO NOTHING;
 
 CREATE INDEX IF NOT EXISTS projection_result_device ON projection_current ((event->'payload'->>'device_id')) WHERE kind='Result';
+ALTER TABLE projection_events ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now();
+CREATE INDEX IF NOT EXISTS projection_events_topic_created_idx ON projection_events (topic, created_at);
+CREATE INDEX IF NOT EXISTS projection_pages_created_idx ON projection_pages (created_at);
+CREATE INDEX IF NOT EXISTS projection_stream_created_idx ON projection_stream (created_at);

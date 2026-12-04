@@ -181,3 +181,38 @@ def test_concurrent_registration_and_timed_out_write(running):
         blocker.execute('SELECT pg_advisory_xact_lock(273001)')
         fails('DEADLINE_EXCEEDED', lambda: client.call('RegisterDevice', timed, timeout=.05))
     fails('NOT_FOUND', lambda: client.call('GetDevice', pb.GetDeviceRequest(device_id=prefix + '-timed')))
+
+
+def test_operation_ttl_prune_and_high_watermark_flush(running, monkeypatch):
+    prefix, service, client = running
+    now = utc()
+    _, d = register(client, prefix, now, 'ttl')
+    old_req = pb.HeartbeatRequest(operation_id=prefix + '-old-hb', device_id=d.device_id, capability_version=1)
+    old_req.observed_at.FromDatetime(now + timedelta(seconds=1))
+    client.call('Heartbeat', old_req)
+    fresh_req = pb.HeartbeatRequest(operation_id=prefix + '-fresh-hb', device_id=d.device_id, capability_version=1)
+    fresh_req.observed_at.FromDatetime(now + timedelta(seconds=2))
+    fresh_resp = client.call('Heartbeat', fresh_req)
+    with psycopg.connect(DSN) as db:
+        db.execute('UPDATE operations SET created_at=%s WHERE id=%s', (now - timedelta(hours=7), old_req.operation_id))
+        db.execute('UPDATE operations SET created_at=%s WHERE id=%s', (now - timedelta(hours=1), fresh_req.operation_id))
+
+    with pytest.raises(ValueError):
+        service.prune_operations(now=now, ttl_hours=0)
+    with pytest.raises(ValueError):
+        service.prune_operations(now=now, batch=0)
+    monkeypatch.setenv('REGISTRY_FLUSH_MB', '-1')
+    with pytest.raises(ValueError):
+        Registry(DSN, service.tokens, 'test-cursor-secret-273')
+    monkeypatch.delenv('REGISTRY_FLUSH_MB')
+
+    summary = service.prune_operations(now=now, ttl_hours=6.0, max_db_mb=0)
+    assert summary == {'deleted': 1, 'flushed': False, 'truncated': False}
+    assert client.call('Heartbeat', fresh_req) == fresh_resp
+    with psycopg.connect(DSN) as db:
+        assert db.execute('SELECT count(*) FROM operations WHERE id=%s', (old_req.operation_id,)).fetchone()[0] == 0
+        assert db.execute('SELECT count(*) FROM operations WHERE id=%s', (fresh_req.operation_id,)).fetchone()[0] == 1
+
+    flushed = service.prune_operations(now=now, ttl_hours=6.0, max_db_mb=0.0001)
+    assert flushed['flushed'] is True and flushed['truncated'] is True
+    assert client.call('GetDevice', pb.GetDeviceRequest(device_id=d.device_id)).device_id == d.device_id

@@ -39,3 +39,17 @@ def test_scenario_cli_is_byte_repeatable(tmp_path):
     assert first == subprocess.check_output(command)
     assert len(first.splitlines()) == 9
     assert json.loads((tmp_path / 'topology.json').read_text())['transformers'][0]['capacity_kw'] == 20
+
+
+def test_bounded_float_validates_limits():
+    from devices.common import bounded_float
+
+    assert bounded_float(None, 6) == 6.0
+    assert bounded_float('0', 64, allow_zero=True) == 0.0
+    for bad in ('0', '-1', 'nan', 'inf'):
+        with pytest.raises(ValueError):
+            bounded_float(bad, 6)
+    with pytest.raises(ValueError):
+        bounded_float(True, 6)
+    with pytest.raises(ValueError):
+        bounded_float('-0.5', 64, allow_zero=True)

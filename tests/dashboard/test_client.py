@@ -133,6 +133,44 @@ def test_sse_versions_ignore_duplicates_and_old_events():
         pool.submit(asyncio.run, check()).result(timeout=10)
 
 
+def test_sse_min_interval_coalesces_bursts_and_bumps_revision():
+    async def check():
+        source = Operations('http://fixture/api/v1', 'fixture-operator-token', sse_min_interval=5.0)
+        await source.http.aclose()
+        calls = []
+        async def snapshot(reset=False):
+            calls.append(reset)
+            source.data = {'present': True}
+            source.revision += 1
+            from time import monotonic
+            source._last_snapshot_at = monotonic()
+            source._sse_pending = False
+            if reset:
+                source.cursor = 'fixture:0'
+            return True
+        class Stream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                for cursor, version in enumerate([2, 3, 4], 1):
+                    event = dict(cursor=f'fixture:{cursor}', event_type='device.updated', entity_id=f'ev-{cursor}',
+                                 version=version, event_time='2026-11-09T18:30:06Z', payload=BASE['devices'][0])
+                    yield f'id: {event["cursor"]}\nevent: device.updated\ndata: {json.dumps(event)}\n\n'.encode()
+                await asyncio.Event().wait()
+        source.snapshot = snapshot
+        source.http = httpx.AsyncClient(base_url='http://fixture/api/v1',
+                                        transport=httpx.MockTransport(lambda r: httpx.Response(200, headers={'content-type': 'text/event-stream'}, stream=Stream())))
+        task = asyncio.create_task(source.listen())
+        for _ in range(100):
+            if source.cursor == 'fixture:3':
+                break
+            await asyncio.sleep(.01)
+        assert source.cursor == 'fixture:3' and calls == [True] and source._sse_pending is True
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await source.close()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(asyncio.run, check()).result(timeout=10)
+
+
 def test_invalid_success_payload_is_reported_as_error():
     async def check():
         source = Operations('http://fixture/api/v1', 'fixture-operator-token')
@@ -273,5 +311,28 @@ def test_review_empty_fixture_configuration_returns_success_and_recovers():
             response = await client.get('/api/v1/transformers', headers={'Authorization':'Bearer fixture-operator-token'})
             assert response.json()['items'] == []
             assert (await client.post('/fixture', json={'fault':''})).status_code == 200
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(asyncio.run, check()).result(timeout=10)
+
+
+def test_live_snapshot_bounds_alert_and_action_pages():
+    async def check():
+        pages = []
+        def handler(request):
+            path = request.url.path.removeprefix('/api/v1')
+            pages.append((path, request.url.params.get('cursor')))
+            if path == '/overview':
+                return httpx.Response(200, json=dict(transformer_count=0, critical_count=0, total_net_load_kw=0, highest_risk=[], freshness='FRESH'),
+                                      headers={'X-Event-ID': 'c:1', 'X-Snapshot-At': '2026-11-28T00:00:00Z'})
+            if path == '/scenarios':
+                return httpx.Response(200, json=dict(scenarios=['normal'], active_run=None))
+            nxt = 'p2' if path in ('/alerts', '/actions') and 'cursor' not in request.url.params else None
+            return httpx.Response(200, json=dict(items=[], next_cursor=nxt, freshness='FRESH'))
+        source = Operations('http://fixture/api/v1', 'fixture-operator-token', sse_min_interval=2.0)
+        await source.http.aclose()
+        source.http = httpx.AsyncClient(base_url='http://fixture/api/v1', transport=httpx.MockTransport(handler))
+        assert await source.snapshot(reset=True)
+        assert ('/alerts', 'p2') not in pages and ('/actions', 'p2') not in pages
+        await source.close()
     with ThreadPoolExecutor(max_workers=1) as pool:
         pool.submit(asyncio.run, check()).result(timeout=10)

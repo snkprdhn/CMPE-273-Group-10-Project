@@ -39,7 +39,14 @@ ACTION_TEST_DSN="$CONTROL_DSN" make action-test
 The replay prints transformer state, actions, commands, complete ordered outbox
 rows and inbox count. `inspect` starts a new process reading committed state.
 Select a **new schema name** to repeat a demo: replay refuses nonempty state;
-it never truncates existing history. Tests create/drop only their random
+it never truncates existing history unless `Control.prune()` is explicitly called.
+In continuous `action.worker` runs, `Control.prune` deletes micro-batches of
+`action_outbox` (`ACTION_OUTBOX_TTL_HOURS`, default `3` h), `action_inbox`
+(`ACTION_INBOX_TTL_HOURS`, default `6` h), `action_windows`, and closed
+`action_commands`/`action_plans` (`ACTION_HISTORY_TTL_HOURS`, default `24` h)
+every `ACTION_PRUNE_INTERVAL_SECONDS` (default `300` s), tightening to 15-minute
+history + async `VACUUM (ANALYZE)` when `pg_database_size` exceeds `ACTION_FLUSH_MB`
+(default `512` MiB; `0` disables) while always preserving active sagas and `action_transformers`. Tests create/drop only their random
 `test_action_*` schemas. The demo schema persists for inspection. Tables use the
 `action_` prefix; [state.sql](state.sql) is additive/idempotent. `migrate` applies
 it without replay; `tick --at 2026-11-22T18:30:30Z` explicitly evaluates deadlines.

@@ -1,6 +1,7 @@
 """Validate the frozen bundle without importing another service's internals."""
 from datetime import datetime, timezone
 import json
+import math
 import re
 from pathlib import Path
 
@@ -34,6 +35,18 @@ def stamp(value):
 
 def instant(value):
     return datetime.fromisoformat(value.replace('Z', '+00:00'))
+
+
+def bounded_float(raw, default, *, allow_zero=False):
+    """Parse a finite numeric limit or interval from configuration."""
+    if raw is None or raw == '':
+        return float(default)
+    if isinstance(raw, bool):
+        raise ValueError('boolean setting is not numeric')
+    value = float(raw)
+    if not math.isfinite(value) or (value < 0 if allow_zero else value <= 0):
+        raise ValueError('expected finite ' + ('non-negative' if allow_zero else 'positive') + ' setting')
+    return value
 
 
 def validate(name, value):
