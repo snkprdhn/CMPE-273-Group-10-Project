@@ -326,3 +326,22 @@ def test_previous_classification_is_carried_only_when_configured(store, records,
     assert state()['state'] == 'STALE'                                          # the older classification is too old to carry
     monkeypatch.setattr(module, 'FRESH_SECONDS', 1)
     assert state()['freshness'] == 'STALE'
+
+
+def test_projection_prune_uses_created_at_index_and_flushes_high_watermark(store, records):
+    store.context(records)
+    feed(store, records['events'])
+    with store.transaction() as db:
+        telemetry_rows = db.execute("SELECT count(*) FROM projection_current WHERE kind='Telemetry'").fetchone()[0]
+    with pytest.raises(ValueError):
+        store.prune(now=NOW, batch=0)
+    with pytest.raises(ValueError):
+        store.prune(now=NOW, max_db_mb=-1)
+
+    flushed = store.prune(now=NOW + timedelta(days=2), minutes=15, batch=3, max_db_mb=0.0001, max_batches=10)
+    assert flushed['flushed'] is True and flushed['events'] > 0
+    with store.transaction() as db:
+        assert db.execute('SELECT count(*) FROM projection_events').fetchone()[0] == 0
+        assert db.execute("SELECT count(*) FROM projection_current WHERE kind='Telemetry'").fetchone()[0] == telemetry_rows
+        assert db.execute("SELECT count(*) FROM projection_current WHERE kind<>'Telemetry'").fetchone()[0] == 0
+    assert len(store.inventory()[0]) > 0

@@ -164,8 +164,11 @@ This preserves context, audit/mutation outcomes, original events and source
 positions, and rotates the stream generation. For loss of the whole database,
 create a new isolated projection store, migrate/seed context and replay the full
 retained Kafka/archive source. Never reset the shared development database or
-other services' topics. Journal retention is the project lifetime; monitor disk
-use. A partial Kafka log cannot reconstruct missing history.
+other services' topics. Standalone runs keep all ingested history until
+`Store.prune()` runs; in continuous scope-filtered worker mode, the load worker
+prunes expired journal/view rows every five minutes using indexed `(topic, created_at)`
+batches (`batch=2000`) plus `VACUUM (ANALYZE)`, and triggers a 15-minute high-watermark
+flush above `PROJECTION_FLUSH_MB` (default `256` MiB; `0` disables). A partial Kafka log cannot reconstruct missing history.
 
 ## Mock operations and ownership
 
@@ -213,6 +216,7 @@ heartbeat, cross-replica replay/pages/mutations, rollback and safe outages.
 | `KAFKA_PREFIX` | String, empty | Existing local topic namespace, immutable for a store; nonsecret |
 | `PROJECTION_GROUP` | String, `projection.v1` | Kafka consumer group; use the same group for consumer replicas; nonsecret |
 | `PROJECTION_TOPICS` | Optional comma-separated canonical topic names, defaults to all six | Canonical unprefixed names, each appearing once; nonsecret |
+| `PROJECTION_FLUSH_MB` | Float, `256` | High-watermark MiB cap triggering 15-minute journal prune + `VACUUM (ANALYZE)` (`0` disables); nonsecret |
 | `--port` | Integer, 18084 | Available TCP port 1–65535; CLI always binds loopback; nonsecret |
 | `--fixtures` | Path, `projection/fixtures.json` | Synthetic validated contract context/events; nonsecret |
 | `PROJECTION_TEST_DSN` | Optional PostgreSQL connection string | Test-owned schema privileges in projection store; secret; absence skips DB tests |

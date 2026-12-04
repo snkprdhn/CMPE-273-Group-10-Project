@@ -146,6 +146,11 @@ with generated `pb` request messages for further fixtures.
   disjoint device sets. Partition assignment/shard coordination is a later gate.
 - Registry uses its nonprivileged owned database, bounded connections/statements,
   transactional operation IDs/capability versions and monotonic heartbeats.
+  A background maintenance loop prunes `operations` older than
+  `REGISTRY_OPERATION_TTL_HOURS` (default `6` hours) every
+  `REGISTRY_PRUNE_INTERVAL_SECONDS` (default `60` s), and truncates
+  `operations` (preserving registered `devices`) if the database reaches
+  `REGISTRY_FLUSH_MB` (default `256` MiB; `0` disables).
   Eligible EVs are controllable, at most 15 seconds old (inclusive), not future,
   and depart more than five minutes after evaluation. Cursors bind transformer,
   policy version, evaluation instant, page size and lexical device position using
@@ -183,6 +188,10 @@ environment, never production infrastructure.
 | `REGISTRY_DSN` | required; Registry-owned PostgreSQL only | Yes |
 | `REGISTRY_{SIMULATOR,ACTION,API}_TOKEN` | required nonempty, separate service tokens | Yes |
 | `REGISTRY_CURSOR_KEY` | required, at least 16 characters; preserve across replicas/restarts | Yes |
+| `REGISTRY_OPERATION_TTL_HOURS`, `REGISTRY_PRUNE_INTERVAL_SECONDS` | `6`, `60`; Registry operation-replay TTL and prune cadence | No |
+| `REGISTRY_FLUSH_MB` | `256`; high-watermark MiB cap before `operations` flush (`0` disables) | No |
+| `EDGE_COMMAND_TTL_HOURS`, `EDGE_PRUNE_INTERVAL_SECONDS` | `24`, `300`; PostgreSQL gateway command dedup TTL and prune cadence | No |
+| `EDGE_COMMAND_FLUSH_MB` | `64`; high-watermark MiB cap on `edge_commands` (`0` disables) | No |
 
 Separate runtime locks/venvs keep Registry independent of Kafka libraries and
 simulation independent of PostgreSQL/gRPC. The combined test lock is not an
@@ -195,7 +204,10 @@ resolve for CI, which is authored but not claimed executed on GitHub.
 simulated gateway selected by `EDGE_DSN`, with its own schema and role. Its
 rate effect, dedup and result outbox share the typed Control authorization
 transaction; unseen old-leader commands are rejected without waiting to observe a
-new device command. The SQLite profile above remains independently runnable and
-uses greatest-seen epochs. Distributed acceptance uses the PostgreSQL profile,
+new device command. In continuous `devices.fleet` runs, `FencedEdgeState.prune_connection`
+expires PostgreSQL `edge_commands` older than `EDGE_COMMAND_TTL_HOURS` (default `24` hours)
+and flushes/truncates `edge_commands` (preserving `edge_state` and `edge_outbox`)
+above `EDGE_COMMAND_FLUSH_MB` (default `64` MiB). The SQLite profile above remains independently runnable and
+uses greatest-seen epochs (lifetime retention). Distributed acceptance uses the PostgreSQL profile,
 never a PostgreSQL/SQLite dual write. See the [local runbook](../infra/connect/README.md)
 for setup, role isolation, tests and explicit integration limitations.

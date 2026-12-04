@@ -311,3 +311,41 @@ def test_reemitted_load_revision_is_skipped_but_other_conflicts_stop(monkeypatch
         with pytest.raises(Conflict):
             worker.main()
         assert 'store' not in calls
+
+
+def test_worker_runs_bounded_prune_and_rejects_invalid_interval(monkeypatch):
+    calls = setup_worker(monkeypatch)
+    monkeypatch.setenv('ACTION_PRUNE_INTERVAL_SECONDS', '0')
+    with pytest.raises(ValueError):
+        worker.main()
+
+    monkeypatch.setenv('ACTION_PRUNE_INTERVAL_SECONDS', '5')
+    stopped = worker.threading.Event()
+    monkeypatch.setattr(worker.threading, 'Event', lambda: stopped)
+    clock = [0.0]
+    monkeypatch.setattr(worker.time, 'monotonic', lambda: clock[0])
+
+    class Consumer:
+        def __init__(self, config):
+            self.polls = 0
+        def subscribe(self, topics): pass
+        def poll(self, timeout):
+            self.polls += 1
+            clock[0] += 3.0
+            if self.polls >= 3:
+                stopped.set()
+            return None
+        def close(self): calls.append('close')
+
+    class Control:
+        def __init__(self, *args, **kwargs): pass
+        def reconcile(self, now): pass
+        def tick(self, now): pass
+        def prune(self, now):
+            calls.append('prune')
+            return {'more': len([c for c in calls if c == 'prune']) == 1}
+
+    monkeypatch.setattr(worker, 'Consumer', Consumer)
+    monkeypatch.setattr(worker, 'Control', Control)
+    worker.main()
+    assert calls.count('prune') == 2

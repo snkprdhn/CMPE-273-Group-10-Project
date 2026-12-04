@@ -4,22 +4,26 @@ CREATE TABLE IF NOT EXISTS action_transformers (
 );
 CREATE TABLE IF NOT EXISTS action_inbox (
     consumer TEXT NOT NULL, id UUID NOT NULL, event JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (consumer, id)
 );
 CREATE TABLE IF NOT EXISTS action_windows (
     transformer_id TEXT NOT NULL REFERENCES action_transformers(id),
     window_id UUID NOT NULL, revision BIGINT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (transformer_id, window_id)
 );
 CREATE TABLE IF NOT EXISTS action_plans (
     id UUID PRIMARY KEY, transformer_id TEXT NOT NULL REFERENCES action_transformers(id),
     window_id UUID NOT NULL, active BOOLEAN NOT NULL, version BIGINT NOT NULL,
-    state JSONB NOT NULL, UNIQUE (transformer_id, window_id)
+    state JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (transformer_id, window_id)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS action_one_active ON action_plans(transformer_id) WHERE active;
 CREATE TABLE IF NOT EXISTS action_commands (
     id UUID PRIMARY KEY, action_id UUID NOT NULL REFERENCES action_plans(id),
     device_id TEXT NOT NULL, command_type TEXT NOT NULL, state JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (action_id, device_id, command_type)
 );
 -- Outbox Event Router-compatible columns. Repeated physical sends retain payload.event_id.
@@ -27,12 +31,23 @@ CREATE TABLE IF NOT EXISTS action_commands (
 CREATE TABLE IF NOT EXISTS action_outbox (
     sequence BIGINT GENERATED ALWAYS AS IDENTITY UNIQUE,
     id UUID PRIMARY KEY, aggregatetype TEXT NOT NULL, aggregateid TEXT NOT NULL,
-    type TEXT NOT NULL, payload JSONB NOT NULL
+    type TEXT NOT NULL, payload JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 -- Additive transport context; never part of the immutable v1 event envelope.
 ALTER TABLE action_outbox ADD COLUMN IF NOT EXISTS traceparent TEXT;
 ALTER TABLE action_outbox ADD COLUMN IF NOT EXISTS correlation_id TEXT;
 ALTER TABLE action_outbox ADD COLUMN IF NOT EXISTS causation_id TEXT;
+ALTER TABLE action_inbox ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now();
+ALTER TABLE action_windows ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now();
+ALTER TABLE action_plans ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
+ALTER TABLE action_commands ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now();
+ALTER TABLE action_outbox ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now();
+CREATE INDEX IF NOT EXISTS action_inbox_created_at_idx ON action_inbox (created_at);
+CREATE INDEX IF NOT EXISTS action_windows_created_at_idx ON action_windows (created_at);
+CREATE INDEX IF NOT EXISTS action_outbox_created_at_idx ON action_outbox (created_at);
+CREATE INDEX IF NOT EXISTS action_plans_inactive_updated_at_idx ON action_plans (updated_at) WHERE NOT active;
+CREATE INDEX IF NOT EXISTS action_commands_action_id_idx ON action_commands (action_id);
 -- One local control shard. Never truncate/reset while command history survives.
 CREATE TABLE IF NOT EXISTS action_authority (
     shard INTEGER PRIMARY KEY CHECK (shard=1), epoch BIGINT NOT NULL CHECK (epoch>0),

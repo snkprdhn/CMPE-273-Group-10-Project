@@ -117,7 +117,7 @@ stateDiagram-v2
 
 ## 6. Retention proposal
 
-Raw telemetry is retained for the short duration needed for replay and the final demonstration. Aggregated load, alerts, actions, command results, configuration, and authoritative audit records are retained for the life of the project. Agent investigations have a shorter configurable retention and may be deleted without changing grid history. Retention must be configurable so load tests do not fill local disks.
+Raw telemetry is retained for the short duration needed for replay and the final demonstration. In continuous hosted deployments, each service bounds its own PostgreSQL retention via rolling TTLs and high-watermark flushes (`registry.operations`, `edge_commands`, `action_*` outbox/inbox/windows/closed history, and `projection_*` journal/views), while active sagas, registered devices, policies, and fencing authority stay durable. Agent investigations have a shorter configurable retention and may be deleted without changing grid history. Retention must be configurable so load and soak runs do not fill disks.
 
 ## 7. Integrity rules
 

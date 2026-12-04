@@ -3,17 +3,19 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import deepcopy
 from datetime import timedelta
+import math
 from pathlib import Path
+import threading
 from uuid import uuid4
 
-from observability import boundary, headers
+from observability import boundary, headers, log
 
 import os
 
 import psycopg
 from psycopg.types.json import Jsonb
 
-from projection.contracts import ApiError, BUNDLE, TOPICS, instant, stamp, utc, validate
+from projection.contracts import ApiError, BUNDLE, TOPICS, bounded_float, instant, stamp, utc, validate
 
 
 # A deployment whose windows close late (a ten second watermark plus transport) may widen these; defaults keep v1 behavior.
@@ -34,6 +36,8 @@ class Store:
         self.dsn = dsn
         # The single-thread consumer may own one connection; HTTP stores do not.
         self.connection = connection
+        self.flush_mb = bounded_float(os.getenv('PROJECTION_FLUSH_MB'), 256.0, allow_zero=True)
+        self._vacuum_lock = threading.Lock()
 
     @contextmanager
     def readonly(self):
@@ -57,6 +61,7 @@ class Store:
 
     def migrate(self):
         with self.transaction() as db:
+            db.execute('SET LOCAL statement_timeout = 15000')
             db.execute(Path(__file__).with_name('001_projection.sql').read_text())
             db.execute('INSERT INTO projection_meta(singleton,generation) VALUES(true,%s) ON CONFLICT DO NOTHING',
                        (uuid4().hex,))
@@ -152,8 +157,8 @@ class Store:
                     self._check_context_load(baseline[0], event['payload'])
             changed = False
             if not old:
-                db.execute('INSERT INTO projection_events VALUES(%s,%s,%s)',
-                           (event['event_id'], topic, Jsonb(event)))
+                db.execute('INSERT INTO projection_events(event_id,topic,event,created_at) VALUES(%s,%s,%s,%s)',
+                           (event['event_id'], topic, Jsonb(event), instant(event['event_time'])))
                 prior = db.execute('SELECT ordering,event FROM projection_current WHERE kind=%s AND id=%s',
                                    (name, identity)).fetchone()
                 if prior and prior[0] == ordering and prior[1]['payload'] != event['payload']:
@@ -437,31 +442,105 @@ class Store:
                            'DO UPDATE SET offset_value=greatest(projection_offsets.offset_value,excluded.offset_value)',
                            (topic, partition, offset))
 
-    def prune(self, now=None, minutes=30, batch=20000, alert_minutes=None, command_minutes=None, action_minutes=None):
-        """Rolling windows per kind. Loads and device telemetry arrive continuously; alerts are written for every
-        classified window and commands for every action. Without limits the views, the journal and the volume grow
-        with run time. Defaults keep loads `minutes`, alerts 60 minutes, commands and results 3 hours, actions 24 hours.
-        The per-device telemetry row (one per device) is not removed."""
-        now = now or utc()
-        windows = {'Load': minutes, 'Telemetry': minutes, 'Alert': alert_minutes or max(minutes, 60),
-                   'Command': command_minutes or 180, 'Result': command_minutes or 180, 'Action': action_minutes or 1440}
+    def _prune_windows(self, now, windows, batch):
         removed = {'events': 0, 'loads': 0}
-        with self.transaction() as db:
-            for kind, keep in windows.items():
-                cutoff = now - timedelta(minutes=keep)
-                topics = [t for t, name in TOPICS.items() if name == kind]
+        for kind, keep in windows.items():
+            cutoff = now - timedelta(minutes=keep)
+            topics = [t for t, name in TOPICS.items() if name == kind]
+            with self.transaction() as db:
                 removed['events'] += db.execute(
                     'DELETE FROM projection_events WHERE event_id IN (SELECT event_id FROM projection_events '
-                    "WHERE topic=ANY(%s) AND (event->>'event_time')::timestamptz < %s LIMIT %s)",
+                    'WHERE topic=ANY(%s) AND created_at < %s LIMIT %s)',
                     (topics, cutoff, batch)).rowcount
                 if kind == 'Telemetry':
                     continue
-                count = db.execute("DELETE FROM projection_current WHERE kind=%s AND (event->>'event_time')::timestamptz < %s",
-                                   (kind, cutoff)).rowcount
-                if kind == 'Load':
-                    removed['loads'] = count
-                elif count:
-                    removed[kind.lower()] = count
+                count = db.execute(
+                    'DELETE FROM projection_current WHERE (kind,id) IN (SELECT kind,id FROM projection_current '
+                    "WHERE kind=%s AND (event->>'event_time')::timestamptz < %s LIMIT %s)",
+                    (kind, cutoff, batch)).rowcount
+            if kind == 'Load':
+                removed['loads'] += count
+            elif count:
+                removed[kind.lower()] = removed.get(kind.lower(), 0) + count
+        return removed
+
+    def _vacuum_with(self, db, tables, *, full=False, limit_bytes=0):
+        stmt = 'VACUUM (FULL, ANALYZE) ' if full else 'VACUUM (ANALYZE) '
+        for table in tables:
+            db.execute(stmt + table)
+        if full and limit_bytes > 0:
+            size = db.execute('SELECT pg_database_size(current_database())').fetchone()[0]
+            if size >= limit_bytes:
+                log('PROJECTION_HARD_FLUSH', db_bytes=size, limit_bytes=limit_bytes)
+                with db.transaction():
+                    db.execute('DELETE FROM projection_events')
+                    db.execute('DELETE FROM projection_pages')
+                    db.execute('DELETE FROM projection_stream')
+                    db.execute("DELETE FROM projection_current WHERE kind<>'Telemetry'")
+                for table in tables:
+                    db.execute('VACUUM (FULL, ANALYZE) ' + table)
+
+    def _vacuum(self, full=False, limit_bytes=0):
+        tables = ('projection_events', 'projection_current', 'projection_pages', 'projection_stream')
+        if not full and self.connection is not None and self.connection.autocommit:
+            self._vacuum_with(self.connection, tables, full=False, limit_bytes=limit_bytes)
+            return
+        with psycopg.connect(self.dsn, connect_timeout=3, autocommit=True) as db:
+            db.execute("SET lock_timeout = '4s'")
+            self._vacuum_with(db, tables, full=full, limit_bytes=limit_bytes)
+
+    def _vacuum_async(self, full=False, limit_bytes=0):
+        if not self._vacuum_lock.acquire(blocking=False):
+            return
+        def run():
+            try:
+                tables = ('projection_events', 'projection_current', 'projection_pages', 'projection_stream')
+                with psycopg.connect(self.dsn, connect_timeout=3, autocommit=True) as db:
+                    db.execute("SET lock_timeout = '4s'")
+                    self._vacuum_with(db, tables, full=full, limit_bytes=limit_bytes)
+            except Exception as exc:
+                log('PROJECTION_VACUUM_ERROR', error_category=type(exc).__name__)
+            finally:
+                self._vacuum_lock.release()
+        threading.Thread(target=run, daemon=True).start()
+
+    def prune(self, now=None, minutes=30, batch=2000, alert_minutes=None, command_minutes=None, action_minutes=None,
+              max_db_mb=None, grace_minutes=15, max_batches=3, async_vacuum=False):
+        """Rolling windows per kind with bounded indexed deletes and high-watermark flush/vacuum."""
+        now = now or utc()
+        limit_mb = self.flush_mb if max_db_mb is None else float(max_db_mb)
+        grace = float(grace_minutes)
+        if not math.isfinite(limit_mb) or limit_mb < 0 or not math.isfinite(grace) or grace < 0:
+            raise ValueError('invalid projection retention parameters')
+        if isinstance(batch, bool) or not isinstance(batch, int) or batch < 1 or isinstance(max_batches, bool) or not isinstance(max_batches, int) or max_batches < 1:
+            raise ValueError('batch and max_batches must be positive integers')
+        windows = {'Load': minutes, 'Telemetry': minutes, 'Alert': alert_minutes or max(minutes, 60),
+                   'Command': command_minutes or 180, 'Result': command_minutes or 180, 'Action': action_minutes or 1440}
+        removed = self._prune_windows(now, windows, batch)
+        flushed = False
+        limit_bytes = int(limit_mb * 1024 * 1024)
+        with self.readonly(), self.transaction() as db:
+            db_size = db.execute('SELECT pg_database_size(current_database())').fetchone()[0]
+        if limit_bytes > 0 and db_size >= limit_bytes:
+            flushed = True
+            log('PROJECTION_HIGH_WATERMARK_FLUSH', db_bytes=db_size, limit_bytes=limit_bytes)
+            tight = {kind: min(keep, grace) for kind, keep in windows.items()}
+            for _ in range(max_batches):
+                step = self._prune_windows(now, tight, batch)
+                for key, value in step.items():
+                    removed[key] = removed.get(key, 0) + value
+                if step['events'] < batch:
+                    break
+            with self.transaction() as db:
+                self._prune(db, now)
+            if async_vacuum:
+                self._vacuum_async(full=True, limit_bytes=limit_bytes)
+            else:
+                self._vacuum(full=True, limit_bytes=limit_bytes)
+        elif removed['events'] >= batch:
+            self._vacuum_async() if async_vacuum else self._vacuum()
+        if flushed:
+            removed['flushed'] = True
         return removed
 
     def rebuild(self):

@@ -391,3 +391,49 @@ def test_authority_expiry_during_effect_rolls_back(control, monkeypatch):
         assert edge.current()[2] == 0 and not edge.pending()
     finally:
         edge.db.close()
+
+
+def test_fenced_edge_command_ttl_prune_and_flush(control):
+    from datetime import timedelta
+    from devices.fencing import FencedEdgeState
+    from devices.common import instant, stamp
+
+    worker, _ = activate(control)
+    replay(worker, dict(steps=CASES[0]['steps'][:2]))
+    old_cmd = control.inspect()['commands'][0]['event']
+    device = next(v['device'] for v in CASES[0]['steps'][0]['values'] if v['device']['device_id'] == old_cmd['payload']['device_id'])
+    fresh_cmd = deepcopy(old_cmd)
+    fresh_at = instant(old_cmd['payload']['issued_at']) + timedelta(hours=23)
+    fresh_cmd['event_id'] = str(uuid4())
+    fresh_cmd['event_time'] = fresh_cmd['ingested_at'] = stamp(fresh_at)
+    fresh_cmd['payload']['command_id'] = str(uuid4())
+    fresh_cmd['payload']['issued_at'] = stamp(fresh_at)
+    fresh_cmd['payload']['expires_at'] = stamp(fresh_at + timedelta(seconds=10))
+    fresh_cmd['payload']['target_rate_kw'] = 2.0
+    with psycopg.connect(control.dsn) as db:
+        db.execute('INSERT INTO action_commands(id,action_id,device_id,command_type,state,created_at) VALUES (%s,%s,%s,%s,%s,%s)',
+                   (fresh_cmd['payload']['command_id'], fresh_cmd['payload']['action_id'], device['device_id'],
+                    'THROTTLE_TEST', psycopg.types.json.Jsonb(dict(id=fresh_cmd['payload']['command_id'], event=fresh_cmd, status='PENDING')), fresh_at))
+
+    edge = FencedEdgeState(control.dsn, device)
+    try:
+        assert edge.apply(old_cmd, device['device_id'], instant(old_cmd['payload']['issued_at']))['payload']['outcome'] == 'APPLIED'
+        assert edge.apply(fresh_cmd, device['device_id'], fresh_at)['payload']['outcome'] == 'APPLIED'
+        with pytest.raises(ValueError):
+            FencedEdgeState.prune_connection(edge.db, now=fresh_at, ttl_hours=0)
+        with pytest.raises(ValueError):
+            FencedEdgeState.prune_connection(edge.db, now=fresh_at, batch=0)
+
+        check_now = instant(old_cmd['payload']['issued_at']) + timedelta(hours=25)
+        pruned = FencedEdgeState.prune_connection(edge.db, now=check_now, ttl_hours=24.0, max_mb=0)
+        assert pruned == {'deleted': 1, 'flushed': False, 'truncated': False}
+        assert edge.db.execute('SELECT count(*) FROM edge_commands').fetchone()[0] == 1
+        assert edge.apply(fresh_cmd, device['device_id'], fresh_at)['payload']['outcome'] == 'ALREADY_APPLIED'
+        assert len(edge.pending()) >= 2 and edge.current()[2] == 2
+
+        flushed = FencedEdgeState.prune_connection(edge.db, now=check_now, ttl_hours=24.0, max_mb=0.0001)
+        assert flushed['flushed'] is True and flushed['truncated'] is True
+        assert edge.db.execute('SELECT count(*) FROM edge_commands').fetchone()[0] == 0
+        assert edge.current()[2] == 2 and len(edge.pending()) >= 2
+    finally:
+        edge.db.close()

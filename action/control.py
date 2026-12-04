@@ -1,14 +1,17 @@
 """PostgreSQL-backed Action saga. No broker, simulator, Flink or model dependency."""
 from contextlib import contextmanager
 from datetime import timedelta
+import math
+import os
 from pathlib import Path
+import threading
 
-from observability import boundary, traced, headers
+from observability import boundary, traced, headers, log
 
 import psycopg
 from psycopg.types.json import Jsonb
 
-from action.domain import (allocate, candidates, close, default_policy, fresh,
+from action.domain import (allocate, bounded_float, candidates, close, default_policy, fresh,
                             identity, instant, stamp, validate)
 
 
@@ -23,29 +26,86 @@ class Control:
         self.dsn, self.registry, self.epoch = dsn, registry, leader_epoch
         self.leadership = leadership
         self.publish_alerts = publish_alerts
+        self.outbox_ttl_hours = bounded_float(os.getenv('ACTION_OUTBOX_TTL_HOURS'), 3.0)
+        self.inbox_ttl_hours = bounded_float(os.getenv('ACTION_INBOX_TTL_HOURS'), 6.0)
+        self.history_ttl_hours = bounded_float(os.getenv('ACTION_HISTORY_TTL_HOURS'), 24.0)
+        self.flush_mb = bounded_float(os.getenv('ACTION_FLUSH_MB'), 512.0, allow_zero=True)
+        self._vacuum_lock = threading.Lock()
+        self._conn_lock = threading.RLock()
+        self._conn = None
+        self._needs_vacuum = False
+        self._needs_full_vacuum = False
+
+    def close(self):
+        """Close the persistent PostgreSQL session held by this Control instance."""
+        with self._conn_lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+                self._conn = None
+
+    def _connection(self):
+        with self._conn_lock:
+            if (self._conn is None or self._conn.closed
+                    or self._conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE):
+                self.close()
+                self._conn = psycopg.connect(self.dsn, connect_timeout=2, autocommit=True)
+            return self._conn
 
     @contextmanager
     def transaction(self, migration=False):
-        with boundary('db.control'), psycopg.connect(self.dsn, connect_timeout=2) as db:
-            db.execute("SET LOCAL statement_timeout = '5s'")
-            db.execute("SET LOCAL idle_in_transaction_session_timeout = '5s'")
-            db.execute("SET LOCAL lock_timeout = '4s'")
-            # ponytail: serialize the small standalone control store; shard this
-            # lock by transformer when measured throughput requires it.
-            db.execute('SELECT pg_advisory_xact_lock(273003)')
-            if not migration:
-                if self.leadership:
-                    if self.epoch != self.leadership.epoch:
-                        raise Conflict('STALE_EPOCH')
+        with boundary('db.control'), self._conn_lock:
+            for attempt in range(2):
+                db = self._connection()
+                cm = db.transaction()
+                try:
+                    cm.__enter__()
+                    db.execute("SET LOCAL statement_timeout = '5s'")
+                    break
+                except psycopg.OperationalError:
+                    try:
+                        cm.__exit__(None, None, None)
+                    except Exception:
+                        pass
+                    self.close()
+                    if attempt:
+                        raise
+            try:
+                db.execute("SET LOCAL idle_in_transaction_session_timeout = '5s'")
+                db.execute("SET LOCAL lock_timeout = '4s'")
+                # ponytail: serialize the small standalone control store; shard this
+                # lock by transformer when measured throughput requires it.
+                db.execute('SELECT pg_advisory_xact_lock(273003)')
+                if not migration:
+                    if self.leadership:
+                        if self.epoch != self.leadership.epoch:
+                            raise Conflict('STALE_EPOCH')
+                        self.leadership.check(db)
+                    elif db.execute('SELECT EXISTS(SELECT 1 FROM action_authority)').fetchone()[0]:
+                        raise Conflict('LEADERSHIP_REQUIRED')
+                yield db
+                if not migration and self.leadership:
                     self.leadership.check(db)
-                elif db.execute('SELECT EXISTS(SELECT 1 FROM action_authority)').fetchone()[0]:
-                    raise Conflict('LEADERSHIP_REQUIRED')
-            yield db
-            if not migration and self.leadership:
-                self.leadership.check(db)
+            except BaseException as exc:
+                try:
+                    cm.__exit__(type(exc), exc, exc.__traceback__)
+                except Exception:
+                    pass
+                if isinstance(exc, psycopg.OperationalError) or db.closed:
+                    self.close()
+                raise
+            else:
+                try:
+                    cm.__exit__(None, None, None)
+                except BaseException:
+                    self.close()
+                    raise
 
     def migrate(self):
         with self.transaction(migration=True) as db:
+            db.execute("SET LOCAL statement_timeout = '60s'")
             # SECURITY DEFINER functions must search the owned schema before temp.
             db.execute("SELECT set_config('search_path', current_setting('search_path') || ',pg_temp', true)")
             db.execute((Path(__file__).with_name('state.sql')).read_text())
@@ -76,21 +136,22 @@ class Control:
             state['recovery'], state['recovery_end'] = 0, None
             self.save_transformer(db, tx, version, state)
 
-    def inbox(self, db, consumer, event):
+    def inbox(self, db, consumer, event, now=None):
         old = db.execute('SELECT event FROM action_inbox WHERE consumer=%s AND id=%s',
                          (consumer, event['event_id'])).fetchone()
         if old:
             if old[0] != event:
                 raise Conflict('EVENT_ID_REUSED')
             return False
-        db.execute('INSERT INTO action_inbox VALUES (%s,%s,%s)', (consumer, event['event_id'], Jsonb(event)))
+        db.execute('INSERT INTO action_inbox(consumer,id,event,created_at) VALUES (%s,%s,%s,%s)',
+                   (consumer, event['event_id'], Jsonb(event), now or instant(event['event_time'])))
         return True
 
     def outbox(self, db, event, schema, key, delivery=None):
         validate(schema, event)
-        db.execute('INSERT INTO action_outbox(id,aggregatetype,aggregateid,type,payload,traceparent,correlation_id,causation_id) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)',
+        db.execute('INSERT INTO action_outbox(id,aggregatetype,aggregateid,type,payload,traceparent,correlation_id,causation_id,created_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)',
                    (delivery or event['event_id'], {'Action':'grid.action.v1','Command':'grid.charger-command.v1','Alert':'grid.alert.v1'}[schema],
-                    key, event['event_type'], Jsonb(event), headers().get('traceparent'), event['correlation_id'], event['causation_id']))
+                    key, event['event_type'], Jsonb(event), headers().get('traceparent'), event['correlation_id'], event['causation_id'], instant(event['event_time'])))
 
     def envelope(self, kind, payload, now, eid, action, cause):
         return dict(event_id=eid, event_type=kind, schema_version=1, source='action.control',
@@ -99,8 +160,8 @@ class Control:
 
     def save_action(self, db, a):
         a['epoch'] = self.epoch
-        if db.execute('UPDATE action_plans SET version=%s,state=%s,active=%s WHERE id=%s AND version=%s',
-                   (a['version'], Jsonb(a), a['status'] != 'COMPLETED', a['id'], a['version'] - 1)).rowcount != 1:
+        if db.execute('UPDATE action_plans SET version=%s,state=%s,active=%s,updated_at=%s WHERE id=%s AND version=%s',
+                   (a['version'], Jsonb(a), a['status'] != 'COMPLETED', instant(a['transition_time']), a['id'], a['version'] - 1)).rowcount != 1:
             raise Conflict('SAGA_VERSION')
 
     def transition(self, db, a, status, now, reason, cause=None):
@@ -134,8 +195,8 @@ class Control:
             event = self.envelope('charger.command', payload, now, identity(f'command-event/{cid}'), a, a['cause'])
             c = dict(id=cid, event=event, status='PENDING', attempts=1,
                      deadline=stamp(now + timedelta(seconds=a['policy']['ack_timeout_seconds'])), result=None)
-            db.execute('INSERT INTO action_commands VALUES (%s,%s,%s,%s,%s)',
-                       (cid, a['id'], allocation['device_id'], kind, Jsonb(c)))
+            db.execute('INSERT INTO action_commands(id,action_id,device_id,command_type,state,created_at) VALUES (%s,%s,%s,%s,%s,%s)',
+                       (cid, a['id'], allocation['device_id'], kind, Jsonb(c), now))
             self.outbox(db, event, 'Command', allocation['device_id'])
 
     def active(self, db, tx):
@@ -151,14 +212,14 @@ class Control:
             raise ValueError('PARTITION_KEY')
         with self.transaction() as db:
             version, state = self.transformer(db, key)
-            if not self.inbox(db, 'load', event):
+            if not self.inbox(db, 'load', event, now):
                 return 'DUPLICATE'
             old = db.execute('SELECT revision FROM action_windows WHERE transformer_id=%s AND window_id=%s',
                              (key, p['window_id'])).fetchone()
             if old and old[0] >= p['revision']:
                 return 'OLD_REVISION'
-            db.execute('INSERT INTO action_windows VALUES (%s,%s,%s) ON CONFLICT(transformer_id,window_id) DO UPDATE SET revision=excluded.revision',
-                       (key, p['window_id'], p['revision']))
+            db.execute('INSERT INTO action_windows(transformer_id,window_id,revision,created_at) VALUES (%s,%s,%s,%s) ON CONFLICT(transformer_id,window_id) DO UPDATE SET revision=excluded.revision, created_at=excluded.created_at',
+                       (key, p['window_id'], p['revision'], now))
             previous = state['latest']
             if previous and instant(p['window_end']) < instant(previous['window_end']):
                 state['recovery'], state['recovery_end'] = 0, None
@@ -207,7 +268,8 @@ class Control:
                  policy=policy, epoch=self.epoch, version=0, status='PLAN_CREATED', allocations=allocations,
                  candidates=eligible, target=target, expected=expected, confirmed=0, acknowledged=0,
                  cause=event['event_id'], created_at=stamp(now), confirmed_at=None)
-        db.execute('INSERT INTO action_plans VALUES (%s,%s,%s,true,0,%s)', (aid, a['tx'], a['window_id'], Jsonb(a)))
+        db.execute('INSERT INTO action_plans(id,transformer_id,window_id,active,version,state,updated_at) VALUES (%s,%s,%s,true,0,%s,%s)',
+                   (aid, a['tx'], a['window_id'], Jsonb(a), now))
         self.transition(db, a, 'PLAN_CREATED', now, 'critical load')
         state['last_plan'], state['recovery'], state['recovery_end'] = stamp(now), 0, None
         if not allocations or expected + 1e-9 < target:
@@ -276,7 +338,7 @@ class Control:
                 raise ValueError('RESULT_BEFORE_COMMAND')
             a = db.execute('SELECT state FROM action_plans WHERE id=%s', (p['action_id'],)).fetchone()[0]
             version, state = self.transformer(db, a['tx'])
-            if not self.inbox(db, 'result', event):
+            if not self.inbox(db, 'result', event, now):
                 return 'DUPLICATE'
             if expected_version is not None and a['version'] != expected_version:
                 raise Conflict('SAGA_VERSION')
@@ -430,3 +492,138 @@ class Control:
                         commands=[r[0] for r in db.execute('SELECT state FROM action_commands ORDER BY id')],
                         outbox=[dict(id=str(r[0]), topic=r[1], key=r[2], event=r[3]) for r in db.execute('SELECT id,aggregatetype,aggregateid,payload FROM action_outbox ORDER BY sequence')],
                         inbox=db.execute('SELECT count(*) FROM action_inbox').fetchone()[0])
+
+    def _prune_table(self, query, cutoff, batch, max_batches):
+        removed = 0
+        for _ in range(max_batches):
+            with self.transaction() as db:
+                count = db.execute(query, (cutoff, batch)).rowcount
+            removed += count
+            if count < batch:
+                break
+        return removed
+
+    def _prune_plans(self, cutoff, batch, max_batches):
+        commands = plans = 0
+        for _ in range(max_batches):
+            with self.transaction() as db:
+                ids = [r[0] for r in db.execute(
+                    'SELECT id FROM action_plans WHERE NOT active AND updated_at < %s LIMIT %s',
+                    (cutoff, batch)).fetchall()]
+                if ids:
+                    commands += db.execute('DELETE FROM action_commands WHERE action_id = ANY(%s)', (ids,)).rowcount
+                    plans += db.execute('DELETE FROM action_plans WHERE id = ANY(%s) AND NOT active', (ids,)).rowcount
+            if len(ids) < batch:
+                break
+        return commands, plans
+
+    def _prune_until(self, outbox_cutoff, inbox_cutoff, history_cutoff, batch, max_batches):
+        outbox = self._prune_table(
+            'DELETE FROM action_outbox WHERE id IN (SELECT id FROM action_outbox WHERE created_at < %s LIMIT %s)',
+            outbox_cutoff, batch, max_batches)
+        inbox = self._prune_table(
+            'DELETE FROM action_inbox WHERE ctid IN (SELECT ctid FROM action_inbox WHERE created_at < %s LIMIT %s)',
+            inbox_cutoff, batch, max_batches)
+        windows = self._prune_table(
+            'DELETE FROM action_windows WHERE ctid IN ('
+            'SELECT w.ctid FROM action_windows w WHERE w.created_at < %s '
+            'AND NOT EXISTS (SELECT 1 FROM action_plans p WHERE p.active AND p.transformer_id=w.transformer_id AND p.window_id=w.window_id) '
+            'LIMIT %s)',
+            history_cutoff, batch, max_batches)
+        commands, plans = self._prune_plans(history_cutoff, batch, max_batches)
+        return {'outbox': outbox, 'inbox': inbox, 'windows': windows, 'commands': commands, 'plans': plans}
+
+    def _db_size(self):
+        with self._conn_lock:
+            for attempt in range(2):
+                db = self._connection()
+                try:
+                    return db.execute('SELECT pg_database_size(current_database())').fetchone()[0]
+                except psycopg.OperationalError:
+                    self.close()
+                    if attempt:
+                        raise
+
+    def _hard_flush(self):
+        with self.transaction() as db:
+            db.execute("SET LOCAL statement_timeout = '60s'")
+            outbox = db.execute('DELETE FROM action_outbox').rowcount
+            inbox = db.execute('DELETE FROM action_inbox').rowcount
+            windows = db.execute(
+                'DELETE FROM action_windows w WHERE NOT EXISTS ('
+                'SELECT 1 FROM action_plans p WHERE p.active AND p.transformer_id=w.transformer_id AND p.window_id=w.window_id)'
+            ).rowcount
+            ids = [r[0] for r in db.execute('SELECT id FROM action_plans WHERE NOT active').fetchall()]
+            commands = plans = 0
+            if ids:
+                commands = db.execute('DELETE FROM action_commands WHERE action_id = ANY(%s)', (ids,)).rowcount
+                plans = db.execute('DELETE FROM action_plans WHERE id = ANY(%s) AND NOT active', (ids,)).rowcount
+        return {'outbox': outbox, 'inbox': inbox, 'windows': windows, 'commands': commands, 'plans': plans}
+
+    def _vacuum(self, full=False, limit_bytes=0):
+        stmt = 'VACUUM (FULL, ANALYZE) ' if full else 'VACUUM (ANALYZE) '
+        tables = ('action_outbox', 'action_inbox', 'action_commands', 'action_windows', 'action_plans')
+        with psycopg.connect(self.dsn, connect_timeout=2, autocommit=True) as db:
+            db.execute("SET lock_timeout = '4s'")
+            for table in tables:
+                db.execute(stmt + table)
+            if full and limit_bytes > 0:
+                size = db.execute('SELECT pg_database_size(current_database())').fetchone()[0]
+                if size >= limit_bytes:
+                    # Grace-window compaction alone still left DB above limit: flush inactive rows and compact again.
+                    log('ACTION_HARD_FLUSH', db_bytes=size, limit_bytes=limit_bytes)
+                    self._hard_flush()
+                    for table in tables:
+                        db.execute('VACUUM (FULL, ANALYZE) ' + table)
+
+    def _vacuum_async(self, full=False, limit_bytes=0):
+        if not self._vacuum_lock.acquire(blocking=False):
+            return
+        def run():
+            try:
+                self._vacuum(full=full, limit_bytes=limit_bytes)
+            except Exception as exc:
+                log('ACTION_VACUUM_ERROR', error_category=type(exc).__name__)
+            finally:
+                self._vacuum_lock.release()
+        threading.Thread(target=run, daemon=True).start()
+
+    def prune(self, now, *, outbox_hours=None, inbox_hours=None, history_hours=None, max_db_mb=None, grace_minutes=15, batch=2000, max_batches=1, async_vacuum=False):
+        """Expire old outbox/inbox/history rows while keeping active sagas, flushing on DB high-watermark."""
+        stamp(now)
+        outbox_h = self.outbox_ttl_hours if outbox_hours is None else float(outbox_hours)
+        inbox_h = self.inbox_ttl_hours if inbox_hours is None else float(inbox_hours)
+        history_h = self.history_ttl_hours if history_hours is None else float(history_hours)
+        limit_mb = self.flush_mb if max_db_mb is None else float(max_db_mb)
+        grace = float(grace_minutes)
+        if any(not math.isfinite(v) or v <= 0 for v in (outbox_h, inbox_h, history_h)) or not math.isfinite(limit_mb) or limit_mb < 0 or not math.isfinite(grace) or grace < 0:
+            raise ValueError('invalid action retention parameters')
+        if isinstance(batch, bool) or not isinstance(batch, int) or batch < 1 or isinstance(max_batches, bool) or not isinstance(max_batches, int) or max_batches < 1:
+            raise ValueError('batch and max_batches must be positive integers')
+        counts = self._prune_until(now - timedelta(hours=outbox_h), now - timedelta(hours=inbox_h),
+                                   now - timedelta(hours=history_h), batch, max_batches)
+        flushed = False
+        limit_bytes = int(limit_mb * 1024 * 1024)
+        db_size = self._db_size()
+        if limit_bytes > 0 and db_size >= limit_bytes:
+            flushed = True
+            self._needs_full_vacuum = True
+            log('ACTION_HIGH_WATERMARK_FLUSH', db_bytes=db_size, limit_bytes=limit_bytes)
+            cutoff = now - timedelta(minutes=grace)
+            extra = self._prune_until(cutoff, cutoff, cutoff, batch, max(max_batches, 5))
+            for key, value in extra.items():
+                counts[key] += value
+        more = any(counts[k] >= batch for k in ('outbox', 'inbox', 'windows', 'commands', 'plans'))
+        if flushed or any(counts[k] > 0 for k in ('outbox', 'inbox', 'windows', 'commands', 'plans')):
+            self._needs_vacuum = True
+        if (self._needs_vacuum or self._needs_full_vacuum) and not more:
+            full = self._needs_full_vacuum
+            self._needs_vacuum = False
+            self._needs_full_vacuum = False
+            if async_vacuum:
+                self._vacuum_async(full=full, limit_bytes=limit_bytes)
+            else:
+                self._vacuum(full=full, limit_bytes=limit_bytes)
+        counts['flushed'] = flushed
+        counts['more'] = more
+        return counts

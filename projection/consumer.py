@@ -87,6 +87,8 @@ def consume(store):
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
     source = {'bootstrap': os.getenv('KAFKA_BOOTSTRAP', '127.0.0.1:19092'), 'prefix': prefix}
+    if hasattr(store, 'migrate'):
+        store.migrate()
     with store.transaction() as db:
         old = db.execute("SELECT value FROM projection_context WHERE kind='transport' AND id='kafka'").fetchone()
         if old and old[0] != source:
@@ -143,10 +145,11 @@ def consume(store):
                     break
                 message = client.poll(0)
             if prune and time.monotonic() >= prune_at:
-                store.prune(minutes=window, alert_minutes=int(os.getenv('PROJECTION_ALERT_MINUTES', '60')),
-                            command_minutes=int(os.getenv('PROJECTION_COMMAND_MINUTES', '180')),
-                            action_minutes=int(os.getenv('PROJECTION_ACTION_MINUTES', '1440')))
-                prune_at = time.monotonic() + 300
+                removed = store.prune(minutes=window, alert_minutes=int(os.getenv('PROJECTION_ALERT_MINUTES', '60')),
+                                      command_minutes=int(os.getenv('PROJECTION_COMMAND_MINUTES', '180')),
+                                      action_minutes=int(os.getenv('PROJECTION_ACTION_MINUTES', '1440')),
+                                      async_vacuum=True)
+                prune_at = time.monotonic() + (5 if removed.get('events', 0) >= 2000 else 300)
             if pending and (pending >= 2000 or time.monotonic() >= commit_at):
                 store.advance(skipped)
                 skipped.clear()
@@ -160,6 +163,8 @@ def consume(store):
 
 
 def assign(store, consumer, partitions, prefix='', rolling=False):
+    if hasattr(store, 'migrate'):
+        store.migrate()
     with store.transaction() as db:
         offsets = {(prefix+t, p): n+1 for t, p, n in db.execute(
             'SELECT topic,partition,offset_value FROM projection_offsets')}

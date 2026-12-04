@@ -94,8 +94,8 @@ flowchart LR
   the edge has a public service. Kafka, PostgreSQL, Flink, API, monitoring
   and Keycloak administration are private.
 - The `grid-ssd` CSI StorageClass uses Standard SSD and Retain. Platform
-  claims hold PostgreSQL, Kafka, Flink checkpoints, Investigator SQLite audit
-  and Caddy TLS. Kafka keeps a rolling three hours (size capped, 8 GiB volume); Investigator evidence has nine-day retention.
+  claims hold PostgreSQL (`data-postgres-0`, expanded to `8Gi` on 2026-12-01), Kafka, Flink checkpoints, Investigator SQLite audit
+  and Caddy TLS. Kafka keeps a rolling three hours (size capped, 8 GiB volume); Investigator evidence has nine-day retention; PostgreSQL `ConfigMap/postgres` caps WAL (`wal_keep_size = 0`, `max_wal_size = 512MB`, `max_slot_wal_keep_size = 768MB`), while Registry (`6` h / `256` MiB), Gateway (`24` h / `64` MiB), Action (`3`–`24` h / `512` MiB), and Projection (`15` m–`24` h / `256` MiB) prune expired rows and flush at high-watermark.
 - Kustomize inheritance is
   [AKS](kustomization.yaml) → [hosted](../hosted/kustomization.yaml) →
   [kind dev](../kind/dev/kustomization.yaml) → [kind base](../kind/base/kustomization.yaml).

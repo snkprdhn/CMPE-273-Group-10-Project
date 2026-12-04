@@ -46,3 +46,12 @@ Flink subtask did all the work, and nothing deleted old data.
 - A stateless Flink restart can re-emit window revisions with different contents; Action keeps the first copy and logs the rest.
 - Compensation restores chargers after a controller restart without an operator. This is acceptable for simulated chargers and
   would need an explicit approval policy for real equipment.
+
+## Amendment — Service PostgreSQL TTLs and high-watermark flush (2026-12-01)
+
+Following a `No space left on device` PostgreSQL outage after ~6 days of continuous soak (`local_dev_registry.operations` at 530 MB / 1.68M rows, `local_dev_control` outbox/inbox/history at 1,015 MB, and AKS `ConfigMap/postgres` still holding `wal_keep_size = 1024`), bounded rolling retention now applies uniformly across all four PostgreSQL-backed service loops:
+
+- **Registry (`devices.registry`)**: `operations` expires after `REGISTRY_OPERATION_TTL_HOURS` (`6` h) and truncates `operations` (keeping `devices`) if `pg_database_size` exceeds `REGISTRY_FLUSH_MB` (`256` MiB).
+- **Gateway (`devices.fencing` / `devices.fleet`)**: `edge_commands` expires after `EDGE_COMMAND_TTL_HOURS` (`24` h) and truncates `edge_commands` (keeping `edge_state` and `edge_outbox`) above `EDGE_COMMAND_FLUSH_MB` (`64` MiB).
+- **Action (`action.control` / `action.worker`)**: micro-batches (`batch=2000`, `max_batches=1` per pass with guarded async `VACUUM (ANALYZE)`) prune `action_outbox` (`3` h), `action_inbox` (`6` h), `action_windows`, and closed `action_commands`/`action_plans` (`24` h), tightening to `15` min above `ACTION_FLUSH_MB` (`512` MiB) while never deleting active plans or blocking leader Lease renewals.
+- **Projection (`projection.store` / `projection.consumer`)**: indexed `(topic, created_at)` deletes (`batch=2000`, async `VACUUM (ANALYZE)`) prevent `statement_timeout = 3000` restarts during post-outage catch-up and tighten to `15` min above `PROJECTION_FLUSH_MB` (`256` MiB).

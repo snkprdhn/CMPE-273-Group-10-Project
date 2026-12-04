@@ -192,10 +192,10 @@ Each service owns its store. One PostgreSQL primary is shared only to fit studen
 
 | Store | Owner | Contents | Rebuildable |
 |---|---|---|---|
-| `local_dev_registry` | Registry | Devices, assignments, capabilities, heartbeat, idempotent operations | From re-registration |
-| `local_dev_control` | Action | Policies, action plans, commands, inbox, outbox, fencing epochs, CDC heartbeat. Schema `integration_kind` | No. Authoritative, needs backup |
-| `integration_edge` schema | Gateway | Simulated charger rate, epoch, effect count, processed commands, result outbox | No (simulated effects) |
-| `local_dev_projection` | Projection | Event journal, load history, alert and action views, SSE cursors, source positions | From Kafka inside retention |
+| `local_dev_registry` | Registry | Devices, assignments, capabilities, heartbeat, TTL-pruned operation replay (`6` h / `256` MiB cap) | From re-registration |
+| `local_dev_control` | Action | Policies, action plans, commands, inbox, outbox, fencing epochs, CDC heartbeat. Active sagas durable; outbox (`3` h), inbox (`6` h), and closed history (`24` h) pruned with `512` MiB high-watermark flush. Schema `integration_kind` | Active state no; history TTL-bounded |
+| `integration_edge` schema | Gateway | Simulated charger rate, epoch, effect count, TTL-pruned processed commands (`24` h / `64` MiB cap), result outbox | State/outbox no; command dedup TTL-bounded |
+| `local_dev_projection` | Projection | Event journal (`created_at`-indexed TTL prune + `256` MiB cap), load history, alert and action views, SSE cursors, source positions | From Kafka inside retention |
 | `local_dev_keycloak` | Keycloak | Realm, users, sessions | From the realm import |
 | Investigator SQLite | Copilot | Investigations, tool calls, evidence references | Non-authoritative |
 
@@ -301,6 +301,7 @@ Previous digests are kept in `.tools/aks-demo/*-previous-image.txt`. Roll back w
 | Action crash-looped on one malformed reading | One non-UUID telemetry record | Action skips malformed readings, re-emitted load revisions and duplicate results |
 | Debezium slot held 600 MB of WAL | Only one table is published | Heartbeat row in the same database advances the slot |
 | Grafana panels timed out | A network policy let only the UI reach Prometheus | Policy allows Grafana |
+| PostgreSQL `No space left on device` after 6-day soak (`573` restarts) | Unpruned `registry.operations` (530 MB), `action_*` (1,015 MB), and live `ConfigMap/postgres` `wal_keep_size=1024` filled `2Gi` PVC | Expanded `data-postgres-0` to `8Gi`, synced WAL limits (`wal_keep_size=0`, `max_wal_size=512MB`, `max_slot_wal_keep_size=768MB`), added rolling TTLs + high-watermark flush/async `VACUUM` across Registry, Fleet/Edge, Action, and Projection |
 
 Open item: `tools.demo_check` reports the slot's lag and WAL size but not its `wal_status`.
 

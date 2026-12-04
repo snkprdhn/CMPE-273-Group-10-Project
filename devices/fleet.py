@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from uuid import NAMESPACE_URL, uuid5
 
-from devices.common import METRICS, event, instant, log, monitor, stamp, utc, validate
+from devices.common import bounded_float, METRICS, event, instant, log, monitor, stamp, utc, validate
 
 WINDOW = 5
 # Per device mix of a transformer: 55% meters, 35% chargers, 10% solar.
@@ -321,7 +321,8 @@ def main():
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stopped.set())
 
-    states, client = {}, None
+    states, client, edge_db = {}, None, None
+    prune_interval = bounded_float(os.getenv('EDGE_PRUNE_INTERVAL_SECONDS'), 300.0)
     hero_devices = [c for c in capabilities if c['controllable']]
     if hero_devices and env.get('EDGE_DSN'):
         import grpc
@@ -378,6 +379,7 @@ def main():
     generated = int(time.time() // WINDOW)
     try:
         flush = time.monotonic() + 10
+        prune_at = time.monotonic() + min(60.0, prune_interval)
         while not stopped.is_set():
             wall = time.time()
             current = int(wall // WINDOW)
@@ -442,6 +444,13 @@ def main():
             if time.monotonic() >= flush:
                 flush_results(edge, publisher) if edge else None
                 flush = time.monotonic() + 10
+            if edge is not None and edge_db is not None and time.monotonic() >= prune_at:
+                try:
+                    from devices.fencing import FencedEdgeState
+                    FencedEdgeState.prune_connection(edge_db)
+                except Exception as exc:
+                    log('EDGE_PRUNE_ERROR', error_category=type(exc).__name__)
+                prune_at = time.monotonic() + prune_interval
             METRICS['fleet_backlog'] = len(ready) + len(delayed)
             stopped.wait(.02)
     finally:

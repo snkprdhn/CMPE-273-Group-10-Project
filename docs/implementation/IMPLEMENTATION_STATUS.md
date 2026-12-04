@@ -2,7 +2,31 @@
 
 Updated **2026-11-28 (America/Los_Angeles)**. The system is deployed on the AKS review cluster and in soak toward the Mon 2026-11-30 demonstration. Read the [master guide](../MASTER_GUIDE.md) and [demo UI plan](DEMO_UI_PLAN.md) for the architecture, deferred Phase 3 scope, and demo script. Local Phase 1/2 audit + UI polish changes are deployed to AKS; workspace commits beyond `14df475` await push authorization. The detailed per-milestone logs from before cleanup are kept privately in `.tools/backup/`.
 
-## Current milestone: Live demo high-impact upgrades & optional polish rolled out to AKS — 2026-11-28
+## Current milestone: Incident recovery — Debezium replication slot restored on AKS — 2026-12-01
+
+During a pre-demo review of the AKS cluster, `tools.demo_check` reported `debezium connector and task` `RUNNING FAILED` and `actions completing: None completed in 10 min`. The connector REST trace was `Unable to obtain valid replication slot`. Root cause: the `postgres-0` pod had restarted (~116 min earlier) and the logical replication slot `integration_kind` was left with `restart_lsn = NULL` and `wal_status = lost`, so Debezium's task could not resume CDC. With CDC dead, no action/alert/command events reached the projection and no new closed-loop actions completed. This matches the documented failure in [MASTER_GUIDE.md](../MASTER_GUIDE.md) ("Debezium task failed, no alerts or commands").
+
+Applied the sanctioned recovery (no code or image change):
+
+1. Dropped the dead, inactive slot: `SELECT pg_drop_replication_slot('integration_kind')` on `local_dev_control` (slot had `active=f`, `wal_status=lost`; publication `integration_kind` retained).
+2. Restarted the failed task: `kubectl annotate kafkaconnector integration-kind strimzi.io/restart-task=0 --overwrite`.
+3. Debezium recreated the slot from the existing publication (`active=t`, `wal_status=reserved`, valid `restart_lsn`).
+
+A secondary symptom resolved on its own: the `action` pod had restarted ~6 min earlier and was replaying a large telemetry backlog (group `integration-kind.action.control.v1` lag ~70k across telemetry partitions). Because the controller only plans on windows `fresh` within 15 s of `window_end` (`action/domain.py:fresh`), stale replayed windows held every transformer in `SAFE_HOLD`. The backlog drained at ~8,300 msgs/min and the worker caught up to live (window staleness 175 s → 20 s), after which live classification and automated throttling resumed.
+
+### Executed verification
+
+| Target | Command / check | Executed result |
+|---|---|---|
+| Debezium task trace | `curl .../connectors/integration-kind/status` | Before: `task 0 FAILED`, `Unable to obtain valid replication slot`. After: `connector RUNNING`, `task 0 RUNNING` |
+| Replication slot | `SELECT ... FROM pg_replication_slots` | Before: `wal_status=lost`, `restart_lsn=NULL`. After: `active=t`, `wal_status=reserved`, `restart_lsn` present |
+| Closed loop end-to-end | `.venv/bin/python -m tools.demo_check` | All checks `PASS`: `actions completing 12.1 in 10 min` (was `None`), `debezium ... RUNNING RUNNING`, `output freshness 1.8 s`, `flink lag 482`, `flink busy 45.5%`, slot lag `3 MB`, WAL `352 MB`, all 11 pods ready `0` restarts, Flink `STABLE/RUNNING`, `0` plans held (checked 2026-12-01 21:06 PST) |
+
+Limitations / unverified:
+- `tools.demo_check` still reports the slot's lag and WAL size but not its `wal_status` (pre-existing open item). A future postgres restart can reintroduce this failure; the fix above is the documented remediation.
+- No code, image, or manifest changed; this was an operational recovery of live CDC state. Workspace commits remain unpushed pending authorization.
+
+## Previous milestone: Live demo high-impact upgrades & optional polish rolled out to AKS — 2026-11-28
 
 Rolled out updated `Deployment/api`, `Deployment/ui`, and `ConfigMap/demo-grid-pipeline` on AKS (Phase 3 features remain explicitly deferred per [DEMO_UI_PLAN.md](DEMO_UI_PLAN.md)).
 
