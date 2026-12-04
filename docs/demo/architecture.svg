@@ -1,0 +1,183 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900" width="1600" height="900" font-family="Inter, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>GridBalance architecture</title>
+  <style>
+    .panel { fill:#0f172a; stroke-width:1.6; }
+    .box { fill:#111c33; stroke-width:1.2; }
+    .h { fill:#f8fafc; font-size:19px; font-weight:700; }
+    .h2 { fill:#f8fafc; font-size:15px; font-weight:700; }
+    .t { fill:#cbd5e1; font-size:13px; }
+    .s { fill:#94a3b8; font-size:12px; }
+    .lbl { fill:#cbd5e1; font-size:12px; font-weight:600; }
+    .pill { fill:#1f1610; stroke:#fb923c; stroke-opacity:.55; stroke-width:1.2; }
+    .pt { fill:#fed7aa; font-size:13px; font-family:'JetBrains Mono', Menlo, Consolas, monospace; }
+    .num { font-size:13px; font-weight:800; fill:#0b1020; }
+    .data { stroke:#94a3b8; stroke-width:2; fill:none; }
+    .cmd { stroke:#34d399; stroke-width:2.2; fill:none; }
+    .plan { stroke:#e879f9; stroke-width:2.2; fill:none; stroke-dasharray:7 5; }
+    .aux { stroke:#64748b; stroke-width:1.6; fill:none; stroke-dasharray:4 4; }
+    .chip { fill:#0b2537; stroke:#38bdf8; stroke-opacity:.5; }
+    .ct { fill:#bae6fd; font-size:13px; font-weight:600; }
+  </style>
+  <defs>
+    <marker id="ad" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#94a3b8"/></marker>
+    <marker id="ac" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#34d399"/></marker>
+    <marker id="ap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#e879f9"/></marker>
+    <marker id="ax" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#64748b"/></marker>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0b1222"/><stop offset="1" stop-color="#060a14"/></linearGradient>
+  </defs>
+
+  <rect width="1600" height="900" rx="18" fill="url(#bg)"/>
+
+  <!-- title and legend -->
+  <text x="40" y="54" fill="#f8fafc" font-size="28" font-weight="800">Grid<tspan fill="#38bdf8">Balance</tspan> architecture</text>
+  <text x="40" y="82" class="t">Utility-managed EV charging on Azure AKS · Kafka · PyFlink · PostgreSQL outbox · Debezium · NiceGUI</text>
+  <g transform="translate(1050,48)">
+    <line x1="0" y1="0" x2="34" y2="0" class="data" marker-end="url(#ad)"/><text x="42" y="4" class="s">telemetry and results</text>
+    <line x1="190" y1="0" x2="224" y2="0" class="cmd" marker-end="url(#ac)"/><text x="232" y="4" class="s">control commands</text>
+    <line x1="360" y1="0" x2="394" y2="0" class="plan" marker-end="url(#ap)"/><text x="402" y="4" class="s">agent plans</text>
+    <text x="0" y="30" class="s">Only one control path: every command goes through Action, the outbox and the fenced gateway.</text>
+  </g>
+
+  <!-- ① Devices -->
+  <rect x="40" y="110" width="290" height="620" rx="14" class="panel" stroke="#22d3ee"/>
+  <circle cx="64" cy="136" r="12" fill="#22d3ee"/><text x="64" y="141" text-anchor="middle" class="num">1</text>
+  <text x="84" y="142" class="h">Devices</text>
+  <rect x="60" y="160" width="250" height="160" rx="10" class="box" stroke="#22d3ee"/>
+  <text x="76" y="186" class="h2">Fleet simulator</text>
+  <text x="76" y="210" class="t">1,000 devices · 25 transformers</text>
+  <text x="76" y="232" class="t">household meters</text>
+  <text x="76" y="252" class="t">EV chargers (70 managed)</text>
+  <text x="76" y="272" class="t">rooftop solar</text>
+  <text x="76" y="300" class="s">about 200 readings per second</text>
+
+  <rect x="60" y="340" width="250" height="140" rx="10" class="box" stroke="#34d399"/>
+  <circle cx="84" cy="366" r="12" fill="#34d399"/><text x="84" y="371" text-anchor="middle" class="num">5</text>
+  <text x="104" y="372" class="h2">Fenced gateway</text>
+  <text x="76" y="400" class="t">checks the Action leader epoch</text>
+  <text x="76" y="420" class="t">drops commands from a stale leader</text>
+  <text x="76" y="440" class="t">applies the rate, sends an ack</text>
+  <path d="M185,340 V324" class="cmd" marker-end="url(#ac)"/>
+  <text x="194" y="335" class="s">set charger rate</text>
+
+  <rect x="60" y="590" width="250" height="110" rx="10" class="box" stroke="#22d3ee" stroke-opacity=".6"/>
+  <text x="76" y="618" class="h2">Registry</text>
+  <text x="76" y="642" class="t">transformer and charger</text>
+  <text x="76" y="662" class="t">inventory and priorities</text>
+
+  <!-- ② Kafka -->
+  <rect x="420" y="110" width="300" height="620" rx="14" class="panel" stroke="#fb923c"/>
+  <circle cx="444" cy="136" r="12" fill="#fb923c"/><text x="444" y="141" text-anchor="middle" class="num">2</text>
+  <text x="464" y="142" class="h">Kafka</text>
+  <text x="530" y="142" class="s">3 brokers · RF 3 · min ISR 2</text>
+  <rect x="440" y="160" width="260" height="36" rx="18" class="pill"/><text x="570" y="183" text-anchor="middle" class="pt">grid.telemetry.v1</text>
+  <rect x="440" y="220" width="260" height="36" rx="18" class="pill" stroke-dasharray="4 3"/><text x="570" y="243" text-anchor="middle" class="pt">telemetry.late · dlq</text>
+  <rect x="440" y="280" width="260" height="36" rx="18" class="pill"/><text x="570" y="303" text-anchor="middle" class="pt">grid.transformer-load.v1</text>
+  <rect x="440" y="352" width="260" height="36" rx="18" class="pill"/><text x="570" y="375" text-anchor="middle" class="pt">grid.command-result.v1</text>
+  <rect x="440" y="432" width="260" height="36" rx="18" class="pill"/><text x="570" y="455" text-anchor="middle" class="pt">grid.charger-command.v1</text>
+  <rect x="440" y="492" width="260" height="36" rx="18" class="pill"/><text x="570" y="515" text-anchor="middle" class="pt">grid.action.v1 · alert.v1</text>
+  <rect x="440" y="620" width="260" height="36" rx="18" class="pill"/><text x="570" y="643" text-anchor="middle" class="pt">grid.plan.v1</text>
+  <text x="570" y="700" text-anchor="middle" class="s">keyed by transformer: one partition,</text>
+  <text x="570" y="716" text-anchor="middle" class="s">readings stay in order</text>
+
+  <!-- ③ PyFlink -->
+  <rect x="810" y="110" width="370" height="200" rx="14" class="panel" stroke="#818cf8"/>
+  <circle cx="834" cy="136" r="12" fill="#818cf8"/><text x="834" y="141" text-anchor="middle" class="num">3</text>
+  <text x="854" y="142" class="h">PyFlink aggregation</text>
+  <text x="830" y="172" class="t">5 s event-time windows per transformer</text>
+  <text x="830" y="196" class="t">10 s watermark: late readings revise a window</text>
+  <text x="830" y="220" class="t">duplicates dropped by event ID</text>
+  <text x="830" y="244" class="t">too late → audit topic · malformed → DLQ</text>
+  <text x="830" y="276" class="s">exactly-once sink: Kafka transactions + checkpoints</text>
+
+  <!-- ④ Action -->
+  <rect x="810" y="340" width="370" height="230" rx="14" class="panel" stroke="#34d399"/>
+  <circle cx="834" cy="366" r="12" fill="#34d399"/><text x="834" y="371" text-anchor="middle" class="num">4</text>
+  <text x="854" y="372" class="h">Action</text>
+  <rect x="830" y="388" width="330" height="42" rx="9" class="box" stroke="#34d399"/>
+  <text x="844" y="414" class="h2">Saga</text>
+  <text x="900" y="414" class="s">overload → throttle → confirm → restore</text>
+  <rect x="830" y="452" width="140" height="42" rx="9" class="box" stroke="#34d399"/>
+  <text x="900" y="478" text-anchor="middle" class="h2">Debezium CDC</text>
+  <rect x="1010" y="452" width="150" height="42" rx="9" class="box" stroke="#34d399"/>
+  <text x="1085" y="472" text-anchor="middle" class="h2">PostgreSQL</text>
+  <text x="1085" y="487" text-anchor="middle" class="s">state + outbox</text>
+  <path d="M1085,430 V450" class="cmd" marker-end="url(#ac)"/>
+  <path d="M1010,473 H972" class="cmd" marker-end="url(#ac)"/>
+  <text x="830" y="522" class="t">decision and command written in one transaction</text>
+  <text x="830" y="546" class="s">each outbox row is published exactly once</text>
+
+  <!-- ⑥ Planner agent -->
+  <rect x="810" y="600" width="370" height="130" rx="14" class="panel" stroke="#e879f9"/>
+  <circle cx="834" cy="626" r="12" fill="#e879f9"/><text x="834" y="631" text-anchor="middle" class="num">6</text>
+  <text x="854" y="632" class="h">Planner agent</text>
+  <text x="830" y="660" class="t">Open-Meteo forecast + recent overloads</text>
+  <text x="830" y="684" class="t">deterministic derating (IEEE C57.91)</text>
+  <text x="830" y="708" class="s">LLM writes the explanation only · template fallback</text>
+
+  <!-- ⑦ Projection and UI -->
+  <circle cx="1415" cy="146" r="22" fill="#1e293b" stroke="#38bdf8" stroke-width="1.5"/>
+  <circle cx="1415" cy="139" r="6" fill="#bae6fd"/><path d="M1403,158 a12,10 0 0 1 24,0" fill="#bae6fd"/>
+  <text x="1448" y="142" class="h2">People</text>
+  <text x="1448" y="160" class="s">operator · fleet · driver</text>
+  <path d="M1415,170 V216" class="data" marker-start="url(#ad)" marker-end="url(#ad)"/>
+
+  <rect x="1270" y="220" width="290" height="300" rx="14" class="panel" stroke="#38bdf8"/>
+  <circle cx="1294" cy="246" r="12" fill="#38bdf8"/><text x="1294" y="251" text-anchor="middle" class="num">7</text>
+  <text x="1314" y="252" class="h">NiceGUI dashboard</text>
+  <rect x="1290" y="274" width="120" height="40" rx="9" class="chip"/><text x="1350" y="299" text-anchor="middle" class="ct">Home</text>
+  <rect x="1420" y="274" width="120" height="40" rx="9" class="chip"/><text x="1480" y="299" text-anchor="middle" class="ct">Live + Map</text>
+  <rect x="1290" y="324" width="120" height="40" rx="9" class="chip"/><text x="1350" y="349" text-anchor="middle" class="ct">Agent</text>
+  <rect x="1420" y="324" width="120" height="40" rx="9" class="chip"/><text x="1480" y="349" text-anchor="middle" class="ct">Fleet</text>
+  <rect x="1290" y="374" width="120" height="40" rx="9" class="chip"/><text x="1350" y="399" text-anchor="middle" class="ct">Driver</text>
+  <rect x="1420" y="374" width="120" height="40" rx="9" class="chip"/><text x="1480" y="399" text-anchor="middle" class="ct">Impact</text>
+  <text x="1290" y="446" class="t">one page per persona</text>
+  <text x="1290" y="468" class="t">live, refreshed every 3 s</text>
+  <text x="1290" y="498" class="s">approve or release agent plans</text>
+
+  <rect x="1270" y="600" width="290" height="130" rx="14" class="panel" stroke="#38bdf8"/>
+  <text x="1290" y="632" class="h">Projection + API</text>
+  <text x="1290" y="660" class="t">read model built from the topics</text>
+  <text x="1290" y="684" class="t">REST + live updates (SSE)</text>
+  <text x="1290" y="708" class="s">reads Registry inventory</text>
+  <path d="M1415,600 V524" class="data" marker-end="url(#ad)"/>
+
+  <!-- flows: devices and aggregation -->
+  <path d="M310,178 H436" class="data" marker-end="url(#ad)"/>
+  <text x="373" y="170" text-anchor="middle" class="lbl">readings</text>
+  <path d="M700,178 H806" class="data" marker-end="url(#ad)"/>
+  <path d="M810,238 H704" class="aux" marker-end="url(#ax)"/>
+  <path d="M810,298 H704" class="data" marker-end="url(#ad)"/>
+  <text x="755" y="290" text-anchor="middle" class="lbl">5 s totals</text>
+
+  <!-- flows: control loop -->
+  <path d="M700,370 H826" class="data" marker-end="url(#ad)"/>
+  <path d="M700,306 H764 V370" class="data"/>
+  <text x="710" y="392" class="lbl">loads + acks</text>
+  <path d="M830,473 H704" class="cmd" marker-end="url(#ac)"/>
+  <path d="M780,473 V510 H704" class="cmd" marker-end="url(#ac)"/>
+  <text x="755" y="465" text-anchor="middle" class="lbl">publish</text>
+  <path d="M440,450 H314" class="cmd" marker-end="url(#ac)"/>
+  <text x="377" y="442" text-anchor="middle" class="lbl">commands</text>
+  <path d="M310,370 H436" class="data" marker-end="url(#ad)"/>
+  <text x="373" y="362" text-anchor="middle" class="lbl">acks</text>
+
+  <!-- flows: agent -->
+  <path d="M810,646 H704" class="plan" marker-end="url(#ap)"/>
+  <text x="755" y="668" text-anchor="middle" class="lbl">propose</text>
+  <path d="M700,630 H760 V592 H1120 V574" class="plan" marker-end="url(#ap)"/>
+  <text x="830" y="586" class="lbl">approved plan lowers the limit</text>
+  <path d="M1266,490 H1225 V665 H1184" class="plan" marker-start="url(#ap)" marker-end="url(#ap)"/>
+  <text x="1236" y="640" class="lbl" transform="rotate(-90 1236 640)">propose · approve</text>
+
+  <!-- flows: projection -->
+  <path d="M570,730 V765 H1415 V734" class="data" marker-end="url(#ad)"/>
+  <rect x="860" y="754" width="300" height="22" rx="6" fill="#0b1222"/>
+  <text x="1010" y="770" text-anchor="middle" class="lbl">loads · actions · alerts · plans</text>
+
+  <!-- observability -->
+  <rect x="40" y="800" width="1520" height="70" rx="14" fill="#0b1222" stroke="#64748b" stroke-dasharray="5 4"/>
+  <text x="64" y="831" class="h2">Observability</text>
+  <text x="64" y="853" class="s">OTel Collector · Prometheus · Grafana · Tempo</text>
+  <text x="430" y="831" class="t">metrics from the Kafka exporter, Flink, Action, Projection, the fleet and kube-state-metrics</text>
+  <text x="430" y="853" class="s">AKS: DS12_v2 platform node + D11_v2 Flink node · Strimzi · Flink Kubernetes Operator · Cilium network policies · images pinned by digest</text>
+</svg>
