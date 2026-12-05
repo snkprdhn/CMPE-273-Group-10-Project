@@ -65,7 +65,7 @@ def test_clicking_a_node_selects_it_and_fetches_its_loads_immediately(page, serv
     expect(detail).to_have_attribute('aria-label', re.compile('tx-003 +load and actions'))
     httpx.post(BACKEND + '/_delay', params=dict(seconds=1.5), trust_env=False)
     before = len([r for r in backend_log() if r['path'].endswith('/tx-004/loads')])
-    click_node(page, topology, charts.STAGE_X['transformer'], 94 - 3 * 88 / 7)        # tx-004: fourth of eight nodes
+    click_node(page, topology, charts.STAGE_X['transformer'], 94 - 3 * 88 / 4)        # tx-004: fourth of the five managed nodes
     expect(page.get_by_text('Loading history…')).to_be_visible(timeout=1500)
     expect(detail).to_have_attribute('aria-label', re.compile('tx-004 +load and actions'))
     assert len([r for r in backend_log() if r['path'].endswith('/tx-004/loads')]) == before + 1     # fetched on the click, not on a later tick
@@ -203,6 +203,20 @@ def test_saga_stepper_follows_the_selected_transformer_and_idles_otherwise(page,
     expect(page.get_by_text('Monitoring tx-004: no active incident')).to_be_visible()
 
 
+def test_tx_query_preselects_and_a_map_marker_selects_a_transformer(page, servers):
+    page.set_viewport_size({'width': 1440, 'height': 900})
+    page.goto(UI + '/live?tx=tx-004')
+    stepper = page.locator('.cr-saga')
+    expect(stepper).to_have_attribute('aria-label', 'Control saga for tx-004', timeout=8000)
+    page.get_by_role('tab', name='Map').click()
+    markers = page.locator('.cr-map path.leaflet-interactive')
+    expect(markers).to_have_count(25, timeout=8000)
+    markers.first.click(force=True)                                      # layers are added in id order: tx-001
+    expect(page.get_by_text(re.compile(r'^tx-001 · \d+ % of'))).to_be_visible(timeout=8000)
+    page.get_by_role('tab', name='Grid operations').click()
+    expect(stepper).to_have_attribute('aria-label', 'Control saga for tx-001', timeout=8000)
+
+
 def fits(page, width, height, columns):
     page.set_viewport_size({'width': width, 'height': height})
     page.goto(UI + '/live')
@@ -229,8 +243,8 @@ def test_core_view_fits_above_the_fold_at_1280x720(page, servers):
 def test_the_four_tabs_share_the_header_and_the_dock(page, servers):
     live(page)
     tabs = page.get_by_role('tab')
-    expect(tabs).to_have_text(['Grid operations', 'Transformers (25)', 'Devices (1,000)', 'Pipeline health'])
-    for name in ('Transformers (25)', 'Devices (1,000)', 'Pipeline health', 'Grid operations'):
+    expect(tabs).to_have_text(['Grid operations', 'Map', 'Transformers (25)', 'Devices (1,000)', 'Pipeline health'])
+    for name in ('Map', 'Transformers (25)', 'Devices (1,000)', 'Pipeline health', 'Grid operations'):
         tabs.filter(has_text=name).click()
         expect(page.locator('#kpi-load')).to_be_visible()
         expect(page.locator('#kpi-throttled')).to_contain_text('/70')
@@ -243,7 +257,7 @@ def row_ids(page):
 
 def test_view_all_link_opens_the_transformer_table_and_a_row_opens_its_detail(page, servers):
     live(page)
-    page.get_by_role('button', name='View all 25 transformers →').click()
+    page.get_by_role('button', name=re.compile(r'^\+20 others')).click()             # the unmanaged transformers left out of the topology
     expect(page.get_by_role('tab', name='Transformers (25)')).to_have_attribute('aria-selected', 'true')
     expect(page.get_by_role('heading', name='All transformers')).to_be_visible()
     for label in ('ID', 'Band', 'Utilization %', 'Net kW', 'EV kW', 'Meter kW', 'Solar kW', 'Capacity kW', 'Managed', 'Saga status', 'Throttled', 'Coverage %'):

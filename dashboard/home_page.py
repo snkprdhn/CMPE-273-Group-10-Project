@@ -1,4 +1,4 @@
-"""/home: the GridBalance landing page. One product story: what it does, who uses it, runnable use cases, how it works.
+"""/home: the GridBalance landing page: hero with KPIs and persona links, runnable use cases, how it works.
 
 Use cases run on the real system. A server-side Runner holds one global lock so only one use case runs at a time
 across every browser tab, starts it through the same validated calls the other pages use (planner settings and
@@ -11,13 +11,14 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import hashlib
 from html import escape
+import re
 import time
 
 from nicegui import ui
 
 from dashboard.chaos import TARGETS, Chaos
 from dashboard.fleet_data import COUNTED, HELD_STATES, SETTLED, epoch, number
-from dashboard.persona_ui import H, fmt, header, styles
+from dashboard.persona_ui import H, PAGE_CSS, car_link, fmt, header, info, styles, tx_link
 from dashboard.planner_client import valid_plan_id
 from dashboard.sessions_client import valid_device
 
@@ -45,61 +46,70 @@ DRILLS = {'broker': 'Kafka broker', 'action': 'Action service'}
 
 SCENARIOS = {
     'heat_wave': dict(
-        title='Heat-wave evening', persona='Grid operator + planner agent', span=2, timeout=300,
+        title='Heat-wave evening', persona='Operator + agent', icon='monitor_heart', timeout=300,
+        line='A 40 °C evening lowers what a transformer can carry.',
         problem='A 40 °C evening cuts how much load a transformer can carry safely, just as everyone plugs in after work.',
         does='The agent reads the forecast, derates the transformer (IEEE C57.91, 1.5 % per °C above 30 °C) and proposes a '
              'lower operating limit. Once you approve, the next EV rush is throttled at that lower limit.',
         watch=(('/agent', 'Agent: the plan card'), ('/live', 'Live: the throttle at the new limit')),
         steps=('Heat forecast', 'Agent proposal', 'Approved', 'Limit lowered', 'EV rush', 'Held at new limit')),
     'rush': dict(
-        title='6 PM EV rush', persona='Grid operator', span=1, timeout=200,
+        title='6 PM EV rush', persona='Grid operator', icon='monitor_heart', tx=RUSH_TX, timeout=200,
+        line='6 PM plug-ins push a transformer past its rating.',
         problem='When dozens of cars plug in at 6 PM, a neighborhood transformer goes past its rating and ages fast.',
         does='Flink sees the overload in a 5-second window. Action throttles the lowest-priority chargers through the fenced '
              'gateway, confirms the drop, then restores them.',
-        watch=(('/live', 'Live: tx-003 and the decision log'),),
+        watch=((f'/live?tx={RUSH_TX}', 'Live: tx-003 and the decision log'),),
         steps=('EV rush sent', 'Overload seen', 'Throttle sent', 'Reduction confirmed', 'Restored')),
     'depot': dict(
-        title='Depot departure crunch', persona='Fleet manager', span=1, timeout=300,
+        title='Depot departure crunch', persona='Fleet manager', icon='local_shipping', tx=DEPOT_TX, timeout=300,
+        line='The depot overloads while some vans must leave soon.',
         problem='The SJ Logistics depot on tx-004 overloads while some vans must leave within the hour.',
         does='Vans that would miss their departure stay at full rate. Vans leaving later are slowed and still finish on time.',
         watch=(('/fleet', 'Fleet: protected and slowed vans'),),
         steps=('EV rush sent', 'Throttle sent', 'Departing vans protected', 'Others slowed', 'Restored')),
     'driver': dict(
-        title='Driver needs a full charge', persona='Driver', span=1, timeout=90, complete_at=1,
+        title='Driver needs a full charge', persona='Driver', icon='electric_car', timeout=90, complete_at=1,
+        line='Her car is slowed, but she needs a full battery.',
         problem='A driver\'s car is being slowed tonight, but she needs a full battery for an early trip.',
         does='Her page says why the car was slowed and when it will be ready. Boost keeps the car at full rate for 15 to '
              '60 minutes (at most 2 Boosts per transformer).',
         watch=(('/driver', 'Driver: her car'),),
         steps=('Car picked', 'Boost on', 'Full rate')),
     'cloud': dict(
-        title='Cloudy afternoon', persona='Grid operator', span=1, timeout=90,
+        title='Cloudy afternoon', persona='Grid operator', icon='wb_cloudy', timeout=90,
+        line='Clouds cut rooftop solar and net load jumps.',
         problem='Clouds pass over rooftop solar, local generation falls and the transformer suddenly carries more net load.',
         does='Solar telemetry drops on the five managed feeders, the net-load windows rise and Action reacts if a limit is crossed.',
         watch=(('/live', 'Live: solar and net load'),),
         steps=('Cloud cover sent', 'Clouds over feeders', 'Solar drops', 'Net load rises', 'Sky clears')),
     'messy': dict(
-        title='Messy data', persona='Engineering', span=1, timeout=150,
+        title='Messy data', persona='Engineering', icon='engineering', timeout=150,
+        line='Meter readings arrive late, out of order and twice.',
         problem='Real meter networks deliver readings late, out of order and twice.',
         does='Event-time windows with watermarks absorb late readings as revisions, and duplicates are dropped by event ID, '
              'so the results do not change.',
         watch=(('/live', 'Live: Pipeline health tab, correctness table'),),
         steps=('Out-of-order sent', 'Late readings absorbed', 'Duplicates sent', 'Duplicates dropped', 'Results unchanged')),
     'failover': dict(
-        title='Failure and recovery', persona='Engineering', span=1, timeout=240,
+        title='Failure and recovery', persona='Engineering', icon='engineering', timeout=240,
+        line='A Kafka broker or the Action service restarts mid-incident.',
         problem='Servers crash and get restarted: a Kafka broker dies, or the Action service is redeployed mid-incident.',
         does='Kafka keeps three replicas of every partition and Action resumes from its committed offsets and its database, '
              'so telemetry keeps flowing, Flink output stays fresh and Action catches up without sending a command twice.',
         watch=(('/live', 'Live: Pipeline health tab'),),
         steps=('Restart sent', 'Telemetry flowing', 'Flink output fresh', 'Action caught up')),
     'disorder': dict(
-        title='Out-of-order data', persona='Engineering', span=1, timeout=DISORDER_SECONDS + 90,
+        title='Out-of-order data', persona='Engineering', icon='engineering', timeout=DISORDER_SECONDS + 90,
+        line='On a congested network, readings arrive late and shuffled.',
         problem='On a congested meter network, readings arrive late and in shuffled order.',
         does='For 60 s the fleet holds readings back and releases them shuffled. Flink windows by event time with a watermark, '
              'so each 5-second transformer total comes out as if the readings had arrived in order.',
         watch=(('/live', 'Live: transformer load and Pipeline health'),),
         steps=('Late, shuffled readings on', 'Late readings absorbed', 'Totals consistent', 'Back in order')),
     'report': dict(
-        title='Agent shift handover', persona='Planner agent', span=2, timeout=40,
+        title='Agent shift handover', persona='Planner agent', icon='smart_toy', timeout=40,
+        line='The evening operator needs a summary of the last shift.',
         problem='The evening operator needs a quick summary of what the agent saw and did on the last shift.',
         does='The agent writes a plain-language handover from its plans, outcomes and grid state. It explains; it never controls.',
         watch=(('/agent', 'Agent: plans and outcomes'),),
@@ -115,80 +125,92 @@ PERSONAS = (
 )
 
 CSS = '''
-.hm-wrap { max-width:1760px; width:100%; margin:auto; padding:14px 28px 64px; gap:26px; }
-.hm-hero { width:100%; display:flex; flex-direction:column; gap:16px; padding:26px 30px 22px; border:1px solid #27272a; border-radius:14px;
+.hm-wrap { max-width:1760px; width:100%; margin:auto; padding:14px 28px 48px; gap:24px; }
+.hm-hero { width:100%; display:flex; flex-direction:column; gap:14px; padding:22px 26px 20px; border:1px solid #27272a; border-radius:14px;
   background:radial-gradient(900px 260px at 0% 0%, #38bdf81f, transparent 65%), linear-gradient(180deg,#18181b,#111113); }
-.hm-hero h1 { font-size:42px; font-weight:800; margin:0; letter-spacing:-.015em; color:#fafafa; line-height:1.05; }
+.hm-hero h1 { font-size:38px; font-weight:800; margin:0; letter-spacing:-.015em; color:#fafafa; line-height:1.05; }
 .hm-hero h1 span { color:#38bdf8; }
-.hm-tag { font-size:19px; color:#d4d4d8; max-width:980px; line-height:1.4; }
-.hm-cta { display:flex; gap:10px; flex-wrap:wrap; }
+.hm-tag { font-size:17px; color:#d4d4d8; line-height:1.4; }
+.hm-heroline { display:flex; align-items:center; justify-content:space-between; gap:16px; flex-wrap:wrap; width:100%; }
+.hm-cta, .hm-personas { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
 .hm-cta a { font-size:14px; padding:6px 14px; border-radius:999px; border:1px solid #3f3f46; color:#e4e4e7; text-decoration:none; }
 .hm-cta a.main { background:#38bdf8; border-color:#38bdf8; color:#0b1220; font-weight:700; }
-.hm-cta a:hover { border-color:#38bdf8; }
+.hm-cta a:hover, .hm-persona:hover { border-color:#38bdf8; }
+.hm-persona { display:inline-flex; align-items:center; gap:6px; font-size:13px; color:#d4d4d8; text-decoration:none; padding:4px 10px;
+  border:1px solid #27272a; border-radius:8px; background:#09090b99; }
+.hm-persona .material-icons { font-size:17px; color:#38bdf8; }
 .hm-kpis { display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:12px; width:100%; }
 .hm-kpis .cr-kpi { background:#09090bcc; padding:8px 14px 8px; }
 .hm-sec { width:100%; display:flex; flex-direction:column; gap:12px; }
+.hm-sechead { display:flex; align-items:center; gap:8px; width:100%; }
 .hm-sec h2 { font-size:20px; font-weight:700; color:#fafafa; margin:0; }
-.hm-lead { font-size:14px; color:#a1a1aa; margin-top:-6px; }
-.hm-personas { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:12px; width:100%; }
-.hm-persona { display:flex; flex-direction:column; gap:4px; background:#18181b; border:1px solid #27272a; border-radius:10px; padding:12px 14px;
-  color:#e4e4e7; text-decoration:none; transition:border-color .15s, background .15s; }
-.hm-persona:hover { border-color:#38bdf8; background:#1c1c20; }
-.hm-persona b { font-size:15px; color:#fafafa; display:flex; align-items:center; gap:8px; }
-.hm-persona .p { font-size:12px; color:#7dd3fc; } .hm-persona .d { font-size:13px; color:#a1a1aa; line-height:1.4; }
 .hm-cases { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:14px; width:100%; align-items:stretch; }
-.hm-case { display:flex; flex-direction:column; gap:8px; min-width:0; padding:14px 16px 12px !important; }
-.hm-case.wide { grid-column:span 2; }
+.hm-case { display:flex; flex-direction:column; gap:10px; min-width:0; padding:14px 16px 12px !important; }
 .hm-case.running { border-color:#fbbf24; box-shadow:0 0 0 1px #fbbf2455; }
-.hm-case .t { font-size:17px; font-weight:700; color:#fafafa; }
+.hm-top { display:flex; align-items:center; gap:8px; width:100%; }
+.hm-top .material-icons.p { font-size:18px; color:#38bdf8; }
+.hm-top > div:first-child, .hm-node > div:first-child { display:flex; align-items:center; gap:7px; }
 .hm-who { font-size:11px; font-weight:700; letter-spacing:.06em; text-transform:uppercase; color:#7dd3fc; }
-.hm-q { font-size:13px; color:#d4d4d8; line-height:1.45; } .hm-q i { font-style:normal; color:#a1a1aa; font-weight:700; margin-right:4px; }
-.hm-watch { font-size:13px; color:#a1a1aa; } .hm-watch a { color:#7dd3fc; margin-right:12px; white-space:nowrap; }
-.hm-saga { gap:6px; flex-wrap:wrap; } .hm-saga .cr-step { flex:0 1 auto; font-size:12px; padding:3px 8px; }
-.hm-saga .cr-step:before { display:none; } .hm-saga .cr-step b { font-weight:700; margin-right:5px; opacity:.7; }
-.hm-facts { font-size:12px; color:#a1a1aa; min-height:16px; }
+.hm-watch { margin-left:auto; display:flex; gap:6px; }
+.hm-watch a { display:inline-flex; align-items:center; gap:3px; font-size:12px; color:#7dd3fc; text-decoration:none; padding:1px 7px;
+  border:1px solid #27272a; border-radius:6px; }
+.hm-watch a:hover { border-color:#38bdf8; } .hm-watch .material-icons { font-size:14px; }
+.hm-case .t { font-size:17px; font-weight:700; color:#fafafa; line-height:1.2; }
+.hm-line { font-size:13px; color:#a1a1aa; margin-top:-6px; }
+.hm-saga { display:flex; align-items:center; gap:0; width:100%; }
+.hm-saga .cr-step { flex:none; width:24px; height:24px; padding:0; border-radius:50%; display:grid; place-items:center; font-size:11px; font-weight:700;
+  border:1.5px solid #3f3f46; background:#09090b; color:#71717a; cursor:default; }
+.hm-saga .cr-step:before { display:none; }
+.hm-saga .cr-step .material-icons { font-size:15px; }
+.hm-saga .cr-step.done { color:#34d399; border-color:#34d399; background:#34d39914; }
+.hm-saga .cr-step.active { color:#fbbf24; border-color:#fbbf24; background:#fbbf2414; animation:hm-pulse 1.4s ease-in-out infinite; }
+.hm-saga .cr-step.hold { color:#f87171; border-color:#f87171; background:#f8717114; }
+.hm-saga i.l { flex:1 1 auto; height:2px; background:#3f3f46; margin:0 3px; } .hm-saga i.l.done { background:#34d39999; }
+@keyframes hm-pulse { 50% { box-shadow:0 0 0 4px #fbbf2433; } }
+@media(prefers-reduced-motion:reduce) { .hm-saga .cr-step.active { animation:none; } }
+.hm-stepname { font-size:12px; color:#a1a1aa; margin-top:4px; } .hm-stepname b { color:#e4e4e7; font-weight:600; }
+.hm-facts { font-size:12px; color:#a1a1aa; min-height:16px; line-height:1.6; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
 .hm-status { font-size:12px; color:#a1a1aa; }
 .hm-status.err { color:#fca5a5; } .hm-status.ok { color:#34d399; } .hm-status.run { color:#fbbf24; }
-.hm-bar { margin-top:auto; display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+.hm-bar { margin-top:auto; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
 .hm-report { white-space:pre-wrap; background:#09090b; border:1px solid #27272a; border-radius:8px; padding:10px 12px; font-size:13px;
   color:#e4e4e7; max-height:260px; overflow:auto; width:100%; }
-.hm-now { font-size:13px; color:#fde68a; background:#fbbf2414; border:1px solid #fbbf24; border-radius:8px; padding:5px 12px; }
-.hm-arch { display:grid; grid-template-columns:repeat(11,auto); align-items:center; justify-content:space-between; gap:8px; width:100%;
+.hm-now { font-size:13px; color:#fde68a; background:#fbbf2414; border:1px solid #fbbf24; border-radius:8px; padding:3px 12px; margin-left:auto; }
+.hm-arch { display:grid; grid-template-columns:repeat(11,auto); align-items:center; justify-content:space-between; gap:10px 8px; width:100%;
   background:#18181b; border:1px solid #27272a; border-radius:12px; padding:16px 18px 14px; }
-.hm-node { background:#09090b; border:1px solid #3f3f46; border-radius:8px; padding:7px 11px; min-width:0; }
-.hm-node b { display:block; font-size:14px; color:#fafafa; } .hm-node span { font-size:11px; color:#a1a1aa; }
-.hm-node.core { border-color:#38bdf8; } .hm-node.ai { border-color:#a78bfa; }
+.hm-node { display:flex; align-items:center; gap:8px; background:#09090b; border:1px solid #3f3f46; border-radius:8px; padding:7px 11px; min-width:0; cursor:help; }
+.hm-node .material-icons { font-size:20px; color:#a1a1aa; }
+.hm-node b { display:block; font-size:14px; color:#fafafa; } .hm-node span.s { font-size:11px; color:#a1a1aa; }
+.hm-node.core { border-color:#38bdf8; } .hm-node.core .material-icons { color:#38bdf8; }
+.hm-node.ai { border-color:#a78bfa; } .hm-node.ai .material-icons { color:#a78bfa; }
 .hm-up { grid-column:1 / 12; display:flex; align-items:center; justify-content:flex-end; gap:8px; padding-right:18%; }
 .hm-up .lbl { font-size:12px; color:#c4b5fd; }
-.hm-guar { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; width:100%; }
-.hm-guar > div { background:#18181b; border:1px solid #27272a; border-left:3px solid #38bdf8; border-radius:8px; padding:9px 12px; font-size:13px; color:#d4d4d8; line-height:1.4; }
-.hm-guar b { display:block; color:#fafafa; font-size:13px; margin-bottom:2px; }
-@media(max-width:1280px) { .hm-kpis { grid-template-columns:repeat(3,minmax(0,1fr)); } .hm-personas { grid-template-columns:repeat(3,minmax(0,1fr)); }
-  .hm-cases { grid-template-columns:repeat(2,minmax(0,1fr)); } .hm-guar { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+.hm-credit { font-size:11px; color:#71717a; }
+@media(max-width:1280px) { .hm-kpis { grid-template-columns:repeat(3,minmax(0,1fr)); } .hm-cases { grid-template-columns:repeat(2,minmax(0,1fr)); } }
 '''
 
-ARCH = '''
-<div class="hm-arch" role="img" aria-label="Architecture: devices to Kafka to PyFlink to Action to the fenced gateway to chargers, with the planner agent feeding approved plans to Action">
-  <div class="hm-node"><b>Devices</b><span>1,000 meters, chargers, solar</span></div><div class="cr-arrow"></div>
-  <div class="hm-node core"><b>Kafka</b><span>grid.telemetry.v1</span></div><div class="cr-arrow"></div>
-  <div class="hm-node core"><b>PyFlink</b><span>5 s event-time windows</span></div><div class="cr-arrow"></div>
-  <div class="hm-node core"><b>Action</b><span>saga · outbox · Debezium CDC</span></div><div class="cr-arrow"></div>
-  <div class="hm-node core"><b>Fenced gateway</b><span>epoch-checked commands</span></div><div class="cr-arrow"></div>
-  <div class="hm-node"><b>Chargers</b><span>new rate applied, acked</span></div>
-  <div class="hm-up">
-    <div class="hm-node ai"><b>Open-Meteo</b><span>temperature, cloud</span></div><div class="cr-arrow"></div>
-    <div class="hm-node ai"><b>Planner agent</b><span>forecast → derate → plan</span></div><div class="cr-arrow"></div>
-    <span class="lbl">↑ approved plans (grid.plan.v1) lower Action's limits; the LLM only explains</span>
-  </div>
-</div>
-'''
-
-GUARANTEES = (
-    ('Event time and late data', 'Windows close on event time with watermarks. A late reading revises its window instead of being lost.'),
-    ('Exactly-once effects', 'Flink checkpoints, a transactional outbox and Debezium CDC publish each decision once; duplicates drop by event ID.'),
-    ('Fencing', 'Every command carries the leader epoch. The gateway rejects commands from a stale leader.'),
-    ('Replay', 'Kafka keeps the log. A restarted Flink or Action resumes from its checkpoint and reaches the same results.'),
+# (name, icon, subtitle, css class, tooltip) for the pipeline diagram; the main row, then the planner row.
+NODES = (
+    ('Devices', 'sensors', '1,000 meters, chargers, solar', '', 'Simulated meters, chargers and rooftop solar publish telemetry.'),
+    ('Kafka', 'storage', 'grid.telemetry.v1', 'core',
+     'Replay: Kafka keeps the log with three replicas. A restarted Flink or Action resumes from its checkpoint and reaches the same results.'),
+    ('PyFlink', 'waves', '5 s event-time windows', 'core',
+     'Event time and late data: windows close on event time with watermarks. A late reading revises its window instead of being lost.'),
+    ('Action', 'tune', 'saga · outbox · CDC', 'core',
+     'Exactly-once effects: Flink checkpoints, a transactional outbox and Debezium CDC publish each decision once; duplicates drop by event ID.'),
+    ('Fenced gateway', 'shield', 'epoch-checked commands', 'core',
+     'Fencing: every command carries the leader epoch. The gateway rejects commands from a stale leader.'),
+    ('Chargers', 'ev_station', 'new rate, acked', '', 'Chargers apply the new rate and acknowledge it.'),
 )
+PLANNER_NODES = (
+    ('Open-Meteo', 'thermostat', 'temperature, cloud', 'ai', 'Temperature and cloud forecast. Weather data by Open-Meteo.com (CC BY 4.0).'),
+    ('Planner agent', 'smart_toy', 'forecast → derate → plan', 'ai',
+     'The language model only explains and answers questions. Control decisions stay deterministic and go through '
+     "Action's validated, fenced path."),
+)
+USE_CASES_INFO = ('Each one runs on the live system. One runs at a time for everyone, so the grid never stacks incidents; '
+                  'the tracker moves only when the real state changes.')
+TX_ID = re.compile(r'\btx-\d{3}\b')
 
 
 # ---- pure helpers ----------------------------------------------------------------------------------------------
@@ -549,15 +571,25 @@ def facts_text(kind, ctx):
 
 
 def tracker_html(kind, run):
+    """Numbered dots joined by lines; each label is a tooltip, and the current step is named underneath."""
     steps = SCENARIOS[kind]['steps']
     reached = run['ctx'].get('reached', 0) if run else -1
     running = bool(run) and run['outcome'] == 'running'
     failed = bool(run) and run['outcome'] in ('stopped', 'timeout', 'error')
-    chips = []
+    cells = []
     for i, label in enumerate(steps):
         cls = 'done' if i < reached else 'active' if running and i == reached else 'hold' if failed and i == reached else ''
-        chips.append(f'<div class="cr-step {cls}"><b>{i + 1}</b>{escape(label)}</div>')
-    return f'<div class="cr-saga hm-saga">{"".join(chips)}</div>'
+        if i:
+            cells.append(f'<i class="l{" done" if i <= reached else ""}"></i>')
+        mark = '<span class="material-icons">check</span>' if cls == 'done' else str(i + 1)
+        cells.append(f'<div class="cr-step {cls}" role="listitem" title="{i + 1}. {escape(label)}" aria-label="Step {i + 1}: {escape(label)}">{mark}</div>')
+    if running or failed:
+        name = f'Step {min(reached + 1, len(steps))} of {len(steps)} · <b>{escape(steps[min(reached, len(steps) - 1)])}</b>'
+    elif run:
+        name = f'All {len(steps)} steps · <b>{escape(steps[-1])}</b>'
+    else:
+        name = f'{len(steps)} steps · {escape(steps[0])} → {escape(steps[-1])}'
+    return f'<div class="cr-saga hm-saga" role="list" aria-label="Steps">{"".join(cells)}</div><div class="hm-stepname">{name}</div>'
 
 
 def status_line(kind, run, me, now):
@@ -579,12 +611,24 @@ def status_line(kind, run, me, now):
 
 
 def watch_html(kind, run):
+    """One small 'watch' link per page the use case shows up on; the full hint is the tooltip."""
     links = []
     for href, label in SCENARIOS[kind]['watch']:
         if kind == 'driver' and run and valid_device(run['ctx'].get('device')):
             href, label = f'/driver?device={run["ctx"]["device"]}', f'Driver: {run["ctx"].get("name") or run["ctx"]["device"]}\'s car'
-        links.append(f'<a href="{escape(href)}">{escape(label)} →</a>')
-    return f'<span><i style="font-style:normal;font-weight:700">What to watch</i> &nbsp;{"".join(links)}</span>'
+        page = href.split('?')[0].strip('/').title()
+        links.append(f'<a href="{escape(href)}" title="{escape(label)}" aria-label="Watch: {escape(label)}">'
+                     f'<span class="material-icons">visibility</span>{escape(page)}</a>')
+    return ''.join(links)
+
+
+def facts_html(kind, run):
+    """facts_text as HTML: escaped, every transformer id a link to /live, the driver's car a link to its page."""
+    if not run:
+        return ''
+    text = TX_ID.sub(lambda m: tx_link(m[0]), escape(facts_text(kind, run['ctx'])))
+    device = run['ctx'].get('device')
+    return f'{car_link(device)} {text}' if kind == 'driver' and valid_device(device) else text
 
 
 def kpi_tiles(summary, scalars, actions, peak_kw, actions_ok, state):
@@ -870,7 +914,7 @@ def register(planner, sessions, fleet_data, chaos=None):
     @ui.page('/home', title='GridBalance')
     async def home(client):
         styles()
-        ui.add_css(CSS)
+        ui.add_css(PAGE_CSS + CSS)
         status = header('UTILITY MANAGED EV CHARGING', 'Use cases')
         me = visitor(client.id)
         memo = {}
@@ -880,39 +924,42 @@ def register(planner, sessions, fleet_data, chaos=None):
                 memo[key] = value
                 setter(element, value)
 
+        def node(name, icon, sub, cls, tip):
+            with ui.element('div').classes(f'hm-node {cls}'.strip()):
+                H(f'<span class="material-icons">{icon}</span><div><b>{escape(name)}</b><span class="s">{escape(sub)}</span></div>')
+                ui.tooltip(tip).props('max-width=340px')
+
         with ui.column().classes('hm-wrap'):
             with ui.element('section').classes('hm-hero'):
                 H('<h1>Grid<span>Balance</span></h1>'
-                  '<div class="hm-tag">Keeps neighborhood transformers within safe limits while every EV is still ready on time.</div>'
-                  '<div class="hm-cta"><a class="main" href="#use-cases">Run a use case ↓</a><a href="/live">Open the live control room</a>'
-                  '<a href="/agent">Meet the planner agent</a><a href="/impact">See the impact</a></div>')
+                  '<div class="hm-tag">Keeps neighborhood transformers within safe limits while every EV is still ready on time.</div>')
+                H('<div class="hm-heroline"><div class="hm-cta"><a class="main" href="#use-cases">Run a use case ↓</a><a href="/live">Open Live</a></div>'
+                  '<nav class="hm-personas" aria-label="Who uses it">' + ''.join(
+                      f'<a class="hm-persona" href="{href}" title="{escape(text)}"><span class="material-icons">{icon}</span>{escape(name)}</a>'
+                      for name, href, icon, text in PERSONAS) + '</nav></div>').classes('w-full')
                 tiles = {}
                 with ui.element('div').classes('hm-kpis'):
                     for t in kpi_tiles({}, {}, [], None, False, None):
                         tiles[t['key']] = H(tile_html(t)).classes('cr-kpi').props(f'id=home-kpi-{t["key"]}')
 
-            with ui.element('section').classes('hm-sec'):
-                H('<h2>Who uses it</h2>')
-                H('<div class="hm-personas">' + ''.join(
-                    f'<a class="hm-persona" href="{href}"><span class="p">{escape(href)}</span>'
-                    f'<b><span class="material-icons" style="font-size:20px;color:#38bdf8">{icon}</span>{escape(name)}</b>'
-                    f'<span class="d">{escape(text)}</span></a>' for name, href, icon, text in PERSONAS) + '</div>').classes('w-full')
-
             with ui.element('section').classes('hm-sec').props('id=use-cases'):
-                H('<h2>Use cases</h2>')
-                H('<div class="hm-lead">Each one runs on the live system. One runs at a time for everyone, so the grid never stacks incidents; '
-                  'the tracker moves only when the real state changes.</div>')
-                now_running = H('').classes('hm-now')
+                with ui.element('div').classes('hm-sechead'):
+                    H('<h2>Use cases</h2>')
+                    info(USE_CASES_INFO)
+                    now_running = H('').classes('hm-now')
                 cards = {}
                 with ui.element('div').classes('hm-cases'):
                     for kind, spec in SCENARIOS.items():
-                        with ui.element('div').classes('cr-card hm-case' + (' wide' if spec['span'] == 2 else '')).props(f'id=case-{kind}') as box:
-                            H(f'<div class="hm-who">{escape(spec["persona"])}</div><div class="t">{escape(spec["title"])}</div>'
-                              f'<div class="hm-q"><i>Problem</i>{escape(spec["problem"])}</div>'
-                              f'<div class="hm-q"><i>GridBalance</i>{escape(spec["does"])}</div>')
-                            watch = H(watch_html(kind, None)).classes('hm-watch')
+                        with ui.element('div').classes('cr-card hm-case').props(f'id=case-{kind}') as box:
+                            with ui.element('div').classes('hm-top'):
+                                H(f'<span class="material-icons p">{spec["icon"]}</span><span class="hm-who">{escape(spec["persona"])}</span>'
+                                  + (f' {tx_link(spec["tx"])}' if spec.get('tx') else ''))
+                                info(f'Problem: {spec["problem"]} GridBalance: {spec["does"]}')
+                                watch = H(watch_html(kind, None)).classes('hm-watch')
+                            H(f'<div class="t">{escape(spec["title"])}</div>')
+                            H(f'<div class="hm-line">{escape(spec["line"])}</div>')
                             tracker = H(tracker_html(kind, None)).classes('w-full')
-                            facts = ui.label('').classes('hm-facts')
+                            facts = H('').classes('hm-facts')
                             report = ui.label('').classes('hm-report') if kind == 'report' else None
                             if report is not None:
                                 report.set_visibility(False)
@@ -935,10 +982,18 @@ def register(planner, sessions, fleet_data, chaos=None):
 
             with ui.element('section').classes('hm-sec'):
                 H('<h2>How it works</h2>')
-                H(ARCH).classes('w-full')
-                H('<div class="hm-guar">' + ''.join(f'<div><b>{escape(t)}</b>{escape(d)}</div>' for t, d in GUARANTEES) + '</div>').classes('w-full')
-                H('<div class="hm-lead" style="margin-top:0">The language model only explains and answers questions. Control decisions stay '
-                  'deterministic and go through Action\'s validated, fenced path. Weather data by Open-Meteo.com (CC BY 4.0).</div>')
+                with ui.element('div').classes('hm-arch').props('role=group aria-label="Architecture: devices to Kafka to PyFlink to Action '
+                                                                 'to the fenced gateway to chargers, with the planner agent feeding approved plans to Action"'):
+                    for i, n in enumerate(NODES):
+                        if i:
+                            H('').classes('cr-arrow')
+                        node(*n)
+                    with ui.element('div').classes('hm-up'):
+                        for n in PLANNER_NODES:
+                            node(*n)
+                            H('').classes('cr-arrow')
+                        H('<span class="lbl">↑ approved plans lower Action\'s limits</span>')
+                H('<div class="hm-credit">Weather data by Open-Meteo.com (CC BY 4.0)</div>')
 
         async def run(kind, target=None):
             error = runner.start(kind, me, target)
@@ -977,7 +1032,7 @@ def register(planner, sessions, fleet_data, chaos=None):
                 mine_running = busy and current['kind'] == kind
                 put(f'{kind}-tracker', c['tracker'], tracker_html(kind, r), lambda e, v: e.set_content(v))
                 put(f'{kind}-watch', c['watch'], watch_html(kind, r), lambda e, v: e.set_content(v))
-                put(f'{kind}-facts', c['facts'], facts_text(kind, r['ctx']) if r else '', lambda e, v: e.set_text(v))
+                put(f'{kind}-facts', c['facts'], facts_html(kind, r), lambda e, v: e.set_content(v))
                 line, cls = status_line(kind, r, me, now)
                 if busy and not mine_running:
                     line = f'Waiting: "{SCENARIOS[current["kind"]]["title"]}" is running. ' + ('' if not r else line)

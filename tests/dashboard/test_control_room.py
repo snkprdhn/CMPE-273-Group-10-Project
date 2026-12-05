@@ -212,6 +212,36 @@ def test_compact_topology_uses_shorter_pills():
     assert compact['symbolSize'][1] < normal['symbolSize'][1]
 
 
+def test_live_loop_topology_shows_only_managed_transformers_as_load_bars():
+    from dashboard.control_room import loop_topology, others_text
+    tx = fleet(critical=('tx-002', 'tx-011'))
+    option = loop_topology(tx, {'tx-002': 7}, 'tx-002', actions=[a_action('tx-002', 'RECOVERY_MONITORING', 7)], limits={'tx-002': 80.8}, charging={'tx-002': 9})
+    json.dumps(option, allow_nan=False)
+    assert len(option['series']) == 7
+    points = node_points(option)
+    assert sorted(n for n in points if n.startswith('tx-') and ' ' not in n) == [f'tx-00{i}' for i in range(1, 6)]   # tx-011 is unmanaged: left out
+    assert [n['name'] for n in option['series'][5]['data']] == ['tx-002']                                           # critical pulses
+    assert points['tx-004'] == [charts.STAGE_X['transformer'], 94 - 3 * 88 / 4]
+    bars = option['series'][6]['data']
+    fill, limit, label = [n for n in bars if n['name'] == 'tx-002']        # every part of a bar is named after its transformer: clicks select it
+    assert fill['symbolSize'][0] == 99 / 100 * 160 and limit['itemStyle']['color'] == charts.PALETTE['sky']
+    assert label['label']['formatter'] == 'tx-002  99% / 80.8%' and bars[2]['label']['formatter'] == 'tx-001  51% / 95%'
+    nodes = {n['name']: n for n in option['series'][4]['data']}
+    assert nodes['tx-002 chargers']['label']['formatter'] == '7 throttled\n9 charging'
+    assert nodes['Control saga']['label']['formatter'] == 'Control saga\ntx-002 · recovering'
+    assert any(line.get('label', {}).get('formatter') == 'EV 0 kW' for line in option['series'][0]['data'])
+    assert others_text(tx) == '+20 others · 1 watch' and others_text(fleet(critical=())) == '+20 others OK'
+    assert loop_topology({})['series'][4]['data'][-2]['name'] == 'Grid + Solar'                                     # empty fleet still renders
+
+
+def test_map_click_picks_the_nearest_marker_only_when_close_on_screen():
+    from dashboard import geo
+    ids = [f'tx-{i:03d}' for i in range(1, 26)]
+    assert geo.nearest(geo.position('tx-004'), ids, 14) == 'tx-004'
+    assert geo.nearest((geo.SJSU[0] + .2, geo.SJSU[1]), ids, 14) is None          # 22 km away: no marker there
+    assert geo.nearest(geo.SJSU, [], 14) is None
+
+
 def test_unchanged_topology_causes_no_chart_update():
     tx = {'tx-001': dict(utilization=50, net=50, capacity=100, band='normal', managed=True, incident=False)}
     store = {}

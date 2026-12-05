@@ -9,8 +9,9 @@ import httpx
 import pytest
 
 from dashboard import aging, geo, persona_ui
-from dashboard.agent_page import chart_option, limit_steps, marker_style, marker_tip, risk_rows_html, watch_list, watch_summary, weather_html
-from dashboard.driver_page import explanation, local_hhmm, next_ready_by, ready_hint, ready_request, ring_svg
+from dashboard.agent_page import chart_option, limit_steps, live_outcome, risk_rows_html, watch_list, watch_summary, weather_html
+from dashboard.driver_page import (explanation, local_hhmm, next_ready_by, picker_groups, picker_html, ready_hint, ready_request,
+                                   ring_svg)
 from dashboard.fakes import FakePlanner, FakeSessions, rating_factor
 from dashboard.fleet_page import depot_summary, kw_chart, record, van_rows_html
 from dashboard.impact_page import accumulate, ambient, history_samples, measured_aging, on_time_share, plan_figures, plans_caption, tiles
@@ -106,7 +107,6 @@ def test_risk_colors_and_labels_mark_unenrolled_transformers():
     assert persona_ui.risk_color('AT_RISK', managed=False) == persona_ui.UNENROLLED_COLOR != persona_ui.RED
     chip = persona_ui.risk_chip(dict(risk='AT_RISK', managed=False))
     assert persona_ui.RED not in chip and 'not enrolled' in chip and 'AT RISK' in chip
-    assert marker_style('AT_RISK', False)['fillColor'] != persona_ui.RED and marker_style('PROTECTED', True)['fillColor'] == persona_ui.BLUE
 
 
 def test_watch_list_keeps_managed_and_hot_transformers_most_urgent_first():
@@ -166,7 +166,10 @@ def test_agent_html_escapes_planner_text():
     html = risk_rows_html([dict(transformer_id=evil, risk=evil, managed=False)])
     assert '<img' not in html and '&lt;img' in html
     assert '<img' not in weather_html({'hourly': [dict(time=evil, temp_c=evil, cloud_pct=1, rating_factor=0.9)]})
-    assert '<img' not in marker_tip(dict(transformer_id=evil, risk='OK'))
+    assert 'href="/live?tx=&lt;img' in html
+    over = dict(thresholds=dict(critical_pct=80.8), outcome=dict(held=False, observed_peak_pct=108.7))
+    assert live_outcome(over, None)[:2] == ('✗ over · 108.7 %', persona_ui.RED)
+    assert live_outcome(dict(thresholds=dict(critical_pct=80.8)), dict(peak_since_plan_pct=70.0))[1] == persona_ui.GREEN
 
 
 def test_chart_option_draws_nameplate_and_the_agent_limit_as_a_step_from_valid_from():
@@ -219,11 +222,23 @@ def test_driver_input_validation():
 def test_driver_explanations_are_friendly_and_specific():
     base = dict(departure_time='2026-12-05T03:10:00Z', throttled_seconds=420, target_soc_pct=80, soc_pct=55)
     assert explanation(dict(base, status='THROTTLED', on_time=True, at_risk=False)) == (
-        "GridBalance slowed your charging for 7 min to protect your neighborhood transformer; you'll still be ready by 7:10 PM PT.")
+        'Slowed 7 min to protect your transformer. Still ready by 7:10 PM PT.')
     assert 'press Boost' in explanation(dict(base, status='THROTTLED', on_time=False, at_risk=True))
     assert 'Boost is on until' in explanation(dict(base, status='PROTECTED', protected_reason='BOOST', boost_until='2026-12-05T02:40:00Z'))
     assert explanation(dict(base, status='READY', soc_pct=80)).startswith('Ready')
     assert 'aria-label="Charge 55 percent, target 80 percent"' in ring_svg(55, 80)
+
+
+def test_driver_picker_groups_the_depot_first_then_home_drivers_by_transformer():
+    cars = run(FakeSessions(clock=Clock()).sessions()).data
+    groups = picker_groups(cars)
+    assert [(t, tx, len(c)) for t, tx, c in groups] == [('SJ Logistics depot', 'tx-004', 14)] + [
+        ('Home drivers', tx, 14) for tx in ('tx-001', 'tx-002', 'tx-003', 'tx-005')]
+    one = picker_groups(cars, 'EV 002-03')
+    assert len(one) == 1 and [c['device_id'] for c in one[0][2]] == ['ev-002-03']
+    html = picker_html(one)
+    assert 'href="/driver?device=ev-002-03"' in html and 'EV 002-03' in html and 'href="/live?tx=tx-002"' in html
+    assert 'No car matches' in picker_html(picker_groups(cars, 'zzz'))
 
 
 # ---- planner client ---------------------------------------------------------------------------------------------
@@ -510,7 +525,7 @@ def test_impact_counts_executed_plans_held_outcomes_and_on_time_share():
     assert by_key['peak']['value'] == '44.0' and by_key['dollars']['value'] == '$1,100' and by_key['aging']['value'] == '0.25'
     assert 'IEEE C57.91' in by_key['aging']['caption'] and '13.0 °C' in by_key['aging']['tip'] and 'since' in by_key['aging']['caption']
     assert '344 kW' in by_key['peak']['visual'] and 'Home drivers' in by_key['ontime']['visual'] and '86 %' in by_key['ontime']['visual']
-    assert by_key['plans']['value'] == '3' and '1 of 2 verified' in by_key['plans']['visual']
+    assert by_key['plans']['value'] == '3' and '1 of 2 verified' in by_key['plans']['caption'] and by_key['ontime']['value'] == '96'
     waiting = tiles({}, (0.0, None, False), 13.0, 'x', (None, 0), (None, 0), plan_figures([]))
     assert waiting[3]['value'] == '–' and waiting[0]['value'] == '–' and 'retrying' in waiting[4]['visual']
     assert plans_caption(dict(executed=2, judged=0, held=0)) == 'none verified yet'

@@ -28,3 +28,12 @@ def distance_km(a, b):
 
 def positions(ids):
     return {name: position(name) for name in ids}
+
+
+def nearest(point, ids, zoom, max_px=20):
+    """The id positioned closest to `point` (lat, lon), or None when it is more than `max_px` screen pixels away at `zoom`."""
+    best = min(ids, key=lambda name: distance_km(point, position(name)), default=None)
+    if best is None:
+        return None
+    metres_per_px = 156543.03 * math.cos(math.radians(point[0])) / 2 ** zoom     # Web Mercator ground resolution
+    return best if distance_km(point, position(best)) * 1000 / metres_per_px <= max_px else None

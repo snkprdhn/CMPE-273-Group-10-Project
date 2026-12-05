@@ -36,8 +36,7 @@ def test_agent_shows_weather_charts_watch_list_map_and_qr(page):
     expect(page.locator('.pa-all')).not_to_be_visible()                 # the full table stays collapsed
     expect(page.get_by_text('No decisions waiting.', exact=False)).to_be_visible()
     expect(page.get_by_text('Approval needed: every plan waits for an operator.')).to_be_visible()
-    expect(page.locator('.leaflet-interactive')).to_have_count(25, timeout=10000)
-    expect(page.get_by_text('OpenStreetMap', exact=True)).to_be_visible()
+    expect(page.locator('.leaflet-interactive')).to_have_count(0)                  # the map moved to /live
     expect(page.locator('.pa-tabs a.pa-tab.on')).to_have_text('Agent')
     expect(page.get_by_test_id('live-status')).to_contain_text('updated', timeout=8000)
     page.get_by_role('button', name='Driver QR').click()
@@ -72,8 +71,9 @@ def test_heat_wave_proposal_is_pinned_on_agent_and_reaches_the_live_banner(page)
     expect(banner).not_to_be_visible(timeout=8000)
     page.goto(UI + '/agent')
     active = page.locator('.cr-card', has_text='Active plans')
-    expect(active).to_contain_text('ACTIVE', timeout=10000)
-    expect(active).to_contain_text('approved by operator')
+    expect(active).to_contain_text('tx-003', timeout=10000)
+    expect(active).to_contain_text('operator')
+    expect(active.locator('a.pa-chip.tx[href="/live?tx=tx-003"]')).to_be_visible()
     expect(page.locator('.pa-needs')).not_to_be_visible()
     active.get_by_role('button', name='Release').click()
     expect(page.get_by_text('Plan released.')).to_be_visible(timeout=5000)
@@ -108,8 +108,14 @@ def test_live_qr_dialog_shows_the_driver_url_and_uses_the_shared_tabs(page):
 
 def test_fleet_lists_fourteen_vans_with_scoped_numbers_and_a_seeded_chart(page):
     page.goto(UI + '/fleet')
-    expect(page.get_by_text('SJ Logistics depot · transformer tx-004')).to_be_visible()
+    expect(page.get_by_role('heading', name='SJ Logistics depot')).to_be_visible()
     expect(page.locator('tr[data-device]')).to_have_count(14, timeout=10000)
+    expect(page.locator('tr[data-device] a.pa-chip.car').first).to_have_attribute('href', re.compile(r'/driver\?device=ev-004-\d\d$'))
+    expect(page.locator('.pa-pagehead a[href="/live?tx=tx-004"]')).to_be_visible()
+    page.get_by_role('button', name=re.compile(r'^Ready \d+$')).click()
+    expect(page.locator('tr[data-device]', has_text='PROTECTED')).to_have_count(0)
+    page.get_by_role('button', name=re.compile(r'^All \d+$')).click()
+    expect(page.locator('tr[data-device]')).to_have_count(14)
     expect(page.locator('#fleet-kw')).to_contain_text('kW')
     expect(page.locator('#fleet-ontime')).to_contain_text('depot vans only')
     expect(page.locator('#fleet-ontime')).to_contain_text('%')
@@ -123,7 +129,12 @@ def test_fleet_lists_fourteen_vans_with_scoped_numbers_and_a_seeded_chart(page):
 def test_driver_redirects_to_a_car_uses_a_desktop_layout_and_handles_full_boost_slots(page):
     page.set_viewport_size({'width': 1440, 'height': 900})
     page.goto(UI + '/driver')
-    expect(page).to_have_url(re.compile(r'/driver\?device=ev-00[1235]-\d\d$'))
+    expect(page.locator('.dv-group')).to_have_count(5, timeout=10000)
+    expect(page.locator('.dv-group').first).to_contain_text('SJ Logistics depot')
+    page.get_by_placeholder('Search name, car number, model or tx').fill('EV 003-07')
+    expect(page.locator('a.dv-pick')).to_have_count(1)
+    page.locator('a.dv-pick').click()
+    expect(page).to_have_url(re.compile(r'/driver\?device=ev-003-07$'))
     expect(page.locator('.dv-big', has_text='Ready by')).to_be_visible(timeout=10000)
     assert page.evaluate('document.documentElement.scrollWidth') <= 1440
     status = page.locator('.dv-grid > .cr-card').bounding_box()
@@ -163,7 +174,7 @@ def test_driver_change_ready_by_and_clean_empty_states(page):
     expect(page.get_by_text('That is not a car on this demo grid')).to_be_visible()
     page.goto(UI + '/driver?device=ev-009-01')
     expect(page.get_by_text('This car has left the charger')).to_be_visible(timeout=8000)
-    expect(page.get_by_role('button', name='Pick another car')).to_be_visible()
+    expect(page.get_by_role('button', name='All drivers')).to_be_visible()
     expect(page.locator('.dv-grid')).not_to_be_visible()
 
 

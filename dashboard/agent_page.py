@@ -1,9 +1,9 @@
 """/agent: the planner agent for the grid operator.
 
-Top to bottom: decisions waiting for the operator, active plans with their live outcome, load vs. safe limit for every
-managed transformer (with the weather in the sixth slot), a short watch list, and the plan history. The right column
-holds the agent controls, the shift handover report, the Ask box and the San Jose map. LLM text is always rendered as
-plain text; control decisions stay with the planner rules and Action.
+Top to bottom: decisions waiting for the operator, a compact table of active plans with their live outcome, then load
+vs. safe limit for every managed transformer (with the weather in the sixth slot) beside the agent controls, the shift
+handover report and the Ask box, a short watch list and the plan history. The map lives on /live. LLM text is always
+rendered as plain text; control decisions stay with the planner rules and Action.
 """
 from datetime import datetime, timezone
 from html import escape
@@ -12,17 +12,14 @@ import math
 from fastapi import Request
 from nicegui import ui
 
-from dashboard import geo, persona_ui
+from dashboard import persona_ui
 from dashboard.persona_ui import (AMBER, BLUE, GREEN, GREY, NEUTRAL, PLAN_COLORS, PLAN_TEXT, POLL_SECONDS, RED, H, badge,
-                                  capacity_text, changed, fmt, header, info, notice_html, parse, pct, pt, risk_chip,
-                                  risk_color, risk_label, risk_text, styles, trigger_text)
+                                  capacity_text, changed, fmt, header, info, notice_html, page_head, parse, pct, pt, risk_chip,
+                                  risk_color, styles, trigger_text, tx_link)
 
 SOURCE_COLORS = {'open-meteo': GREEN, 'cache': AMBER, 'climatology': NEUTRAL, 'scenario': AMBER}
 SOURCE_TEXT = {'open-meteo': 'live Open-Meteo', 'cache': 'cached Open-Meteo', 'climatology': 'December climatology (fallback)',
                'scenario': 'heat-wave scenario'}
-DEFAULT_IDS = [f'tx-{i:03d}' for i in range(1, 26)]
-OSM_TILES = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png'
-OSM_ATTRIBUTION = '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
 NAMEPLATE_CRITICAL = 95.0
 HORIZON_MS = 10 * 60 * 1000          # charts run 10 minutes past "now" so a plan's limit is visible ahead
 WATCH_ROWS = 8
@@ -59,8 +56,11 @@ CSS = '''
 .pa-dec-actions { display:flex; flex-direction:column; gap:8px; min-width:150px; }
 .pa-dec-actions .q-btn { min-height:42px; font-size:15px; font-weight:700; border-radius:9px; }
 .pa-clear { width:100%; box-sizing:border-box; display:flex; align-items:center; gap:10px; background:#18181b; border:1px solid #27272a; border-radius:10px; padding:8px 14px; color:#a1a1aa; font-size:14px; }
-.pa-active-row { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:14px; align-items:center; width:100%; }
-.pa-active-row + .pa-active-row { border-top:1px solid #27272a; margin-top:6px; padding-top:6px; }
+.pa-act { display:grid; grid-template-columns:100px 150px 80px 120px minmax(0,1fr) 190px 110px; gap:12px; align-items:center; width:100%;
+  font-size:13px; color:#e4e4e7; padding:5px 0; }
+.pa-act + .pa-act { border-top:1px solid #27272a; }
+.pa-act.head { font-size:11px; color:#71717a; text-transform:uppercase; letter-spacing:.04em; padding-top:0; }
+.pa-act .q-btn { justify-self:end; }
 .pa-tile-h { display:flex; align-items:center; justify-content:space-between; gap:6px; font-size:12px; white-space:nowrap; overflow:hidden; }
 .pa-tile-h b { font-size:14px; color:#fafafa; }
 .pa-wbig { display:flex; align-items:baseline; gap:8px; margin:2px 0 4px; }
@@ -247,7 +247,7 @@ def risk_rows_html(transformers, plans=(), css='pa-watch'):
             '<th>Safe limit</th><th>Plan</th></tr>')
     rows = []
     for t in transformers:
-        rows.append(f'<tr data-tx="{escape(str(t.get("transformer_id")))}"><td><b>{escape(str(t.get("transformer_id")))}</b></td>'
+        rows.append(f'<tr data-tx="{escape(str(t.get("transformer_id")))}"><td>{tx_link(t.get("transformer_id"))}</td>'
                     f'<td>{risk_chip(t)}</td><td>{load_bar(t)}</td><td>{fmt(t.get("peak_15m_pct"), 1)} %</td>'
                     f'<td>{fmt(t.get("limit_pct"), 1)} %</td><td class="text-xs">{plan_cell(t, plans)}</td></tr>')
     return f'<table class="pa-table {css}">{head}{"".join(rows)}</table>'
@@ -262,16 +262,6 @@ def watch_summary(transformers, shown):
     calm = len(rest) - hot
     parts = ([f'{calm} OK or not enrolled'] if calm else []) + ([f'{hot} more on watch'] if hot else [])
     return f'+{len(rest)} more transformers: {", ".join(parts)}.'
-
-
-def marker_style(risk, managed):
-    if not managed:
-        return {'radius': 6, 'color': '#a1a1aa', 'weight': 1, 'fillColor': '#52525b', 'fillOpacity': 0.9}
-    return {'radius': 10, 'color': '#09090b', 'weight': 2, 'fillColor': risk_color(risk), 'fillOpacity': 0.95}
-
-
-def marker_tip(tx):
-    return escape(f'{tx.get("transformer_id")} · {risk_label(tx)} · peak {fmt(tx.get("peak_15m_pct"), 1)} %')
 
 
 # ---- plans -----------------------------------------------------------------------------------------------------
@@ -322,19 +312,25 @@ def model_note(model, fallback=None):
 
 
 def live_outcome(plan, tx):
-    """(text, colour) of how an active plan is doing right now."""
+    """(short badge text, colour, tooltip) of how an active plan is doing right now."""
     limit = (plan.get('thresholds') or {}).get('critical_pct')
     outcome = plan.get('outcome')
     if isinstance(outcome, dict):
+        peak = pct(outcome.get('observed_peak_pct'))
         if outcome.get('held'):
-            return f'Verified: the peak stayed at {pct(outcome.get("observed_peak_pct"))}, under the limit', GREEN
-        return f'Verified: the peak reached {pct(outcome.get("observed_peak_pct"))}, over the limit', RED
+            return f'✓ held · {peak}', GREEN, f'Verified: the peak stayed at {peak}, under the limit.'
+        return f'✗ over · {peak}', RED, f'Verified: the peak reached {peak}, over the limit.'
     since = (tx or {}).get('peak_since_plan_pct')
     if number(since) and number(limit):
         if since < limit:
-            return f'Peak since approval {pct(since)}: holding under the limit', GREEN
-        return f'Peak since approval {pct(since)}: above the limit', RED
-    return 'Watching the load since approval…', NEUTRAL
+            return f'holding · {pct(since)}', GREEN, f'Peak since approval {pct(since)}: holding under the limit.'
+        return f'above · {pct(since)}', RED, f'Peak since approval {pct(since)}: above the limit.'
+    return 'watching', NEUTRAL, 'Watching the load since approval.'
+
+
+def outcome_html(plan, tx):
+    text, color, tip = live_outcome(plan, tx)
+    return f'<span title="{escape(tip)}">{badge(text, color)}</span>'
 
 
 def history_html(plans):
@@ -348,7 +344,7 @@ def history_html(plans):
                   f'{"held" if outcome.get("held") else "exceeded"}</span>')
         who = f' · approved by {escape(str(p["approved_by"]).lower())}' if p.get('approved_by') else ''
         rows.append(f'<tr data-plan="{escape(str(p.get("plan_id")))}"><td>{badge(PLAN_TEXT.get(status, status), PLAN_COLORS.get(status, NEUTRAL))}</td>'
-                    f'<td><b>{escape(str(p.get("transformer_id")))}</b> · {escape(trigger_text(p.get("trigger")))}</td>'
+                    f'<td>{tx_link(p.get("transformer_id"))} · {escape(trigger_text(p.get("trigger")))}</td>'
                     f'<td class="text-xs">{escape(capacity_text(p.get("rating_factor")))}{who}</td>'
                     f'<td>{pct((p.get("thresholds") or {}).get("critical_pct"))}</td><td>{escape(pt(p.get("created_at")))}</td>'
                     f'<td class="text-xs">{result}</td></tr>')
@@ -383,7 +379,7 @@ def decision_card(plan, on_action):
     with ui.element('div').classes('pa-decision w-full').props(f'data-plan={escape(str(plan.get("plan_id")))}'):
         with ui.element('div').classes('pa-dec-grid'):
             with ui.column().classes('gap-1 min-w-0'):
-                H(f'<div class="pa-dec-title">{escape(str(plan.get("transformer_id")))} · {escape(trigger_text(plan.get("trigger")))} '
+                H(f'<div class="pa-dec-title">{tx_link(plan.get("transformer_id"))} · {escape(trigger_text(plan.get("trigger")))} '
                   f'{badge("PROPOSED", AMBER)}</div>')
                 ui.label(decision_sentence(plan)).classes('pa-dec-why')
                 H(f'<div class="pa-dec-meta">Proposed {escape(pt(plan.get("created_at")))} · Action still validates and fences every change</div>')
@@ -395,16 +391,20 @@ def decision_card(plan, on_action):
             plan_details(plan)
 
 
+ACTIVE_HEAD = ('Transformer', 'Reason', 'Limit', 'Until', 'Approved', 'Outcome', '')
+
+
 def active_row(plan, on_action):
-    """One active plan; returns the label that tick() updates with the live outcome."""
-    with ui.element('div').classes('pa-active-row').props(f'data-plan={escape(str(plan.get("plan_id")))}'):
-        with ui.column().classes('gap-0 min-w-0'):
-            who = f' · approved by {str(plan["approved_by"]).lower()}' if plan.get('approved_by') else ''
-            H(f'<div>{badge("ACTIVE", BLUE)} <b>{escape(str(plan.get("transformer_id")))}</b> · {escape(trigger_text(plan.get("trigger")))} · '
-              f'limit {pct((plan.get("thresholds") or {}).get("critical_pct"))} until {escape(pt(plan.get("valid_until")))}'
-              f'<span class="muted text-xs">{escape(who)} at {escape(pt(plan.get("valid_from")))}</span></div>')
-            outcome = ui.label('').classes('text-sm')
-        ui.button('Release', icon='undo', on_click=lambda: on_action('release', plan['plan_id'])).props('outline no-caps color=grey-4')
+    """One active plan as a table row; returns the cell that tick() updates with the live outcome badge."""
+    who = str(plan.get('approved_by') or '–').lower()
+    with ui.element('div').classes('pa-act').props(f'data-plan={escape(str(plan.get("plan_id")))}'):
+        H(tx_link(plan.get('transformer_id')))
+        H(f'<span class="pa-chip">{escape(trigger_text(plan.get("trigger")))}</span>')
+        H(f'<b>{pct((plan.get("thresholds") or {}).get("critical_pct"))}</b>')
+        ui.label(pt(plan.get('valid_until')))
+        ui.label(f'{who} · {pt(plan.get("valid_from"))}').classes('muted')
+        outcome = H('')
+        ui.button('Release', icon='undo', on_click=lambda: on_action('release', plan['plan_id'])).props('outline dense no-caps color=grey-4')
     return outcome
 
 
@@ -419,66 +419,57 @@ def register(planner):
         ui.add_css(CSS)
         status = header('Planner agent', 'Agent', request)
         memo, sync, seen = {}, {'busy': False}, {'ok': False, 'at': None}
-        charts, markers, outcomes = {}, {}, {}
+        charts, outcomes = {}, {}
 
         with ui.column().classes('pa-wrap'):
+            page_head('Planner agent', 'It proposes safe limits; you decide; Action enforces.')
             error = H('').classes('w-full')
             needs = ui.element('div').classes('pa-needs')
             needs.set_visibility(False)
             clear = H('<div class="pa-clear"><span class="dot" style="background:#34d399"></span>No decisions waiting. '
-                      'Turn on the heat-wave scenario to see the agent propose a plan.</div>').classes('w-full')
+                      '<span class="muted text-xs">The agent keeps watching.</span></div>').classes('w-full')
             clear.set_visibility(False)
             active_card = ui.element('div').classes('cr-card w-full')
             active_card.set_visibility(False)
             with ui.element('div').classes('pa-grid2'):
-                with ui.element('div').classes('pa-col'):
-                    with ui.element('div').classes('cr-card'):
-                        with ui.row().classes('items-center justify-between w-full no-wrap'):
-                            H('<h3 style="margin:0">Load vs. safe limit · managed transformers</h3>')
-                            H(f'<div class="pa-legend"><span><i style="border-color:{LOAD_COLOR}"></i>load</span>'
-                              f'<span><i style="border-color:{GREY};border-top-style:dashed"></i>nameplate 95 %</span>'
-                              f'<span><i style="border-color:{AMBER}"></i>agent limit</span>'
-                              f'<span><i style="border-color:{AMBER};border-top-style:dashed"></i>proposed limit</span></div>')
-                        with ui.element('div').classes('pa-charts').style('margin-top:8px'):
-                            chart_box = ui.element('div').classes('pa-contents')
-                            with ui.element('div').props('id=agent-weather'):
-                                with ui.element('div').classes('pa-tile-h'):
-                                    H('<b>Weather · San Jose</b>')
-                                    source = H('')
-                                weather_now = H('')
-                                weather = H('')
-                                with ui.row().classes('items-center gap-1 no-wrap').style('margin-top:2px'):
-                                    attribution = ui.label('').classes('muted').style('font-size:10px')
-                                    ui.link('open-meteo.com', 'https://open-meteo.com/', new_tab=True).style('font-size:10px')
-                    with ui.element('div').classes('cr-card'):
-                        with ui.row().classes('items-center justify-between w-full no-wrap'):
-                            H('<h3 style="margin:0">Watch list</h3>')
-                            H('<span class="muted text-xs">enrolled transformers and any on watch</span>')
-                        watch = H('').classes('w-full')
-                        rest = ui.label('').classes('muted text-xs')
-                        with ui.expansion('All transformers').classes('pa-inline w-full'):
-                            all_table = H('').classes('w-full')
-                    with ui.expansion('Plan history').classes('w-full'):
-                        history = H('').classes('w-full')
+                with ui.element('div').classes('cr-card'):
+                    with ui.row().classes('items-center justify-between w-full no-wrap'):
+                        H('<h3 style="margin:0">Load vs. safe limit · managed transformers</h3>')
+                        H(f'<div class="pa-legend"><span><i style="border-color:{LOAD_COLOR}"></i>load</span>'
+                          f'<span><i style="border-color:{GREY};border-top-style:dashed"></i>nameplate 95 %</span>'
+                          f'<span><i style="border-color:{AMBER}"></i>agent limit</span>'
+                          f'<span><i style="border-color:{AMBER};border-top-style:dashed"></i>proposed limit</span></div>')
+                    with ui.element('div').classes('pa-charts').style('margin-top:8px'):
+                        chart_box = ui.element('div').classes('pa-contents')
+                        with ui.element('div').props('id=agent-weather'):
+                            with ui.element('div').classes('pa-tile-h'):
+                                H('<b>Weather · San Jose</b>')
+                                source = H('')
+                            weather_now = H('')
+                            weather = H('')
+                            with ui.row().classes('items-center gap-1 no-wrap').style('margin-top:2px'):
+                                attribution = ui.label('').classes('muted').style('font-size:10px')
+                                ui.link('open-meteo.com', 'https://open-meteo.com/', new_tab=True).style('font-size:10px')
                 with ui.element('div').classes('pa-col'):
                     with ui.element('div').classes('cr-card'):
                         H('<h3>Agent controls</h3>')
-                        auto = ui.switch('Auto-approve plans', on_change=lambda e: None if sync['busy'] else on_auto(e.value))
-                        auto_hint = ui.label('').classes('muted text-sm')
+                        auto = ui.switch('Auto-approve plans', on_change=lambda e: None if sync['busy'] else on_auto(e.value)).props('dense')
+                        auto_hint = ui.label('').classes('muted text-xs').style('margin:-4px 0 6px 34px')
                         with ui.row().classes('items-center gap-3 no-wrap'):
-                            heat = ui.switch('Heat-wave scenario (40 °C)', on_change=lambda e: None if sync['busy'] else on_heat(e.value))
-                            minutes = ui.number('Minutes', value=60, min=15, max=180, step=15, precision=0).props('dense dark outlined').classes('w-24')
-                        heat_hint = ui.label('').classes('muted text-sm')
-                        sources = H('').classes('w-full').style('margin-top:6px')
-                        with ui.row().classes('pa-meta'):
-                            llm = ui.label('')
-                            with ui.icon('info_outline').classes('pa-i').props('tabindex=0 aria-label="About the language model"'):
-                                llm_tip = ui.tooltip('')
+                            heat = ui.switch('Heat-wave scenario (40 °C)', on_change=lambda e: None if sync['busy'] else on_heat(e.value)).props('dense')
+                            minutes = ui.number('Minutes', value=60, min=15, max=180, step=15, precision=0).props('dense dark outlined').classes('w-20')
+                        heat_hint = ui.label('').classes('muted text-xs').style('margin:-4px 0 0 34px')
+                        with ui.row().classes('items-center gap-3 w-full').style('margin-top:8px;border-top:1px solid #27272a;padding-top:8px'):
+                            sources = H('')
+                            with ui.row().classes('pa-meta'):
+                                llm = H('')
+                                with ui.icon('info_outline').classes('pa-i').props('tabindex=0 aria-label="About the language model"'):
+                                    llm_tip = ui.tooltip('')
                     with ui.element('div').classes('cr-card'):
                         with ui.row().classes('items-center justify-between w-full no-wrap'):
                             H('<h3 style="margin:0">Shift handover</h3>')
                             report_button = ui.button('Shift report', icon='summarize', on_click=lambda: make_report()).props('unelevated dense no-caps color=primary')
-                        report_hint = ui.label('A plain-language summary of this shift for the next operator.').classes('muted text-sm')
+                        report_hint = ui.label('Summary of this shift for the next operator.').classes('muted text-sm')
                         report = ui.label('').classes('pa-answer').props('role=status aria-live=polite data-testid=shift-report')
                         report.set_visibility(False)
                         with ui.row().classes('pa-meta') as report_meta:
@@ -501,15 +492,16 @@ def register(planner):
                                 answer_tip = ui.tooltip('')
                         answer_meta.set_visibility(False)
                         question.on('keydown.enter', lambda: ask())
-                    with ui.element('div').classes('cr-card'):
-                        H('<h3>San Jose transformers (synthetic locations)</h3>')
-                        grid_map = ui.leaflet(center=geo.SJSU, zoom=13).classes('w-full pa-map')
-                        grid_map.clear_layers()
-                        grid_map.tile_layer(url_template=OSM_TILES, options={'attribution': OSM_ATTRIBUTION, 'maxZoom': 19})
-                        for name in DEFAULT_IDS:
-                            markers[name] = grid_map.generic_layer(name='circleMarker', args=[list(geo.position(name)), marker_style(None, False)])
-                        H(' '.join(badge(risk_text(k), c) for k, c in (('OK', GREEN), ('WATCH', AMBER), ('AT_RISK', RED), ('PROTECTED', BLUE)))
-                          + f' {badge("not enrolled", NEUTRAL)} <span class="muted text-xs">large markers: managed</span>')
+            with ui.element('div').classes('cr-card w-full'):
+                with ui.row().classes('items-center gap-2 no-wrap'):
+                    H('<h3 style="margin:0">Watch list</h3>')
+                    info('Enrolled transformers and any other transformer on watch, most urgent first. The bar tick is the safe limit.')
+                watch = H('').classes('w-full')
+                rest = ui.label('').classes('muted text-xs')
+                with ui.expansion('All transformers').classes('pa-inline w-full'):
+                    all_table = H('').classes('w-full')
+            with ui.expansion('Plan history').classes('w-full'):
+                history = H('').classes('w-full')
 
         async def on_action(verb, plan_id):
             reply = await getattr(planner, verb)(plan_id)
@@ -599,7 +591,7 @@ def register(planner):
                                else 'Approval needed: every plan waits for an operator.')
             until = settings.get('scenario_until')
             heat_hint.set_text(f'Heat wave until {pt(until)} ({persona_ui.relative(until)}).' if settings.get('scenario') == 'heat_wave' and until
-                               else 'Normal weather: forecast from Open-Meteo, or climatology when it is unavailable.')
+                               else 'Normal weather (Open-Meteo, climatology fallback).')
 
         def show_decisions(state):
             pending = persona_ui.proposals(state)
@@ -620,17 +612,16 @@ def register(planner):
                 active_card.clear()
                 outcomes.clear()
                 with active_card:
-                    H('<h3>Active plans</h3>')
+                    H(f'<h3>Active plans · {len(active)}</h3>')
+                    H(''.join(f'<span>{h}</span>' for h in ACTIVE_HEAD)).classes('pa-act head')
                     for plan in active:
                         outcomes[plan['plan_id']] = active_row(plan, on_action)
             active_card.set_visibility(bool(active))
             by_tx = {t['transformer_id']: t for t in state['transformers']}
             for plan in active:
-                text, color = live_outcome(plan, by_tx.get(plan.get('transformer_id')))
-                label = outcomes.get(plan['plan_id'])
-                if label is not None:
-                    label.set_text(text)
-                    label.style(f'color:{color}')
+                cell = outcomes.get(plan['plan_id'])
+                if cell is not None:
+                    cell.set_content(outcome_html(plan, by_tx.get(plan.get('transformer_id'))))
 
         def show_charts(managed, plans, available):
             ids = [t['transformer_id'] for t in managed]
@@ -648,8 +639,8 @@ def register(planner):
                                      else 'The agent reports no managed transformers.').classes('muted text-sm')
             for t in managed:
                 title, chart = charts[t['transformer_id']]
-                title.set_content(f'<div class="pa-tile-h"><span><b>{escape(t["transformer_id"])}</b> {risk_chip(t)}</span>'
-                                  f'<span class="muted">now {fmt(t.get("utilization_pct"), 1)} % · limit {fmt(t.get("limit_pct"), 1)} %</span></div>')
+                title.set_content(f'<div class="pa-tile-h"><span>{tx_link(t["transformer_id"])} {risk_chip(t)}</span>'
+                                  f'<span class="muted" title="limit {pct(t.get("limit_pct"))}">now {pct(t.get("utilization_pct"))}</span></div>')
                 option = chart_option(t, plans)
                 if changed(memo, f'chart-{t["transformer_id"]}', option):
                     chart.options.clear()
@@ -674,19 +665,6 @@ def register(planner):
             if changed(memo, 'about', options):
                 about.set_options(options, value=about.value if about.value in options else '')
 
-        def show_map(transformers):
-            for t in transformers:
-                layer = markers.get(t['transformer_id'])
-                if layer is None:
-                    continue
-                style = marker_style(t.get('risk'), t.get('managed'))
-                tip = marker_tip(t)
-                if changed(memo, f'marker-{t["transformer_id"]}', (style, tip)):
-                    layer.args[1] = style                     # kept for a map re-initialisation
-                    layer.run_method('setStyle', style)
-                    layer.run_method('unbindTooltip')
-                    layer.run_method('bindTooltip', tip)
-
         async def tick():
             state = await planner.state()
             if state['available']:
@@ -707,8 +685,8 @@ def register(planner):
             attribution.set_text(w.get('attribution') or 'Weather data by Open-Meteo.com (CC BY 4.0)')
             sources.set_content(sources_html(state.get('sources')))
             llm_state = state['llm']
-            llm.set_text('Explanations: language model available' if llm_state.get('available')
-                         else 'Explanations: template text (language model offline)')
+            llm.set_content(f'<span class="pa-src"><span><span class="dot" style="background:{GREEN if llm_state.get("available") else AMBER}"></span>'
+                            f'Explanations: {"AI" if llm_state.get("available") else "template"}</span></span>')
             llm_tip.set_text(f'Model {llm_state.get("model") or "–"} · {fmt(llm_state.get("calls_today"))} of '
                              f'{fmt(llm_state.get("daily_limit"))} calls today. It only explains; it never makes control decisions.')
             show_settings(state)
@@ -716,17 +694,6 @@ def register(planner):
             show_active(state)
             show_charts([t for t in state['transformers'] if t.get('managed')], state['plans'], state['available'])
             show_lists(state)
-            show_map(state['transformers'])
-
-        async def first():
-            await tick()
-            try:
-                await grid_map.initialized()
-            except Exception:
-                return
-            for key in [k for k in memo if k.startswith('marker-')]:
-                del memo[key]                                # re-bind tooltips now that the map exists in the browser
-            await tick()
 
         ui.timer(POLL_SECONDS, tick)
-        ui.timer(0.1, first, once=True)
+        ui.timer(0.1, tick, once=True)

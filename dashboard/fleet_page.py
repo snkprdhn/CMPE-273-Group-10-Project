@@ -14,14 +14,25 @@ from fastapi import Request
 from nicegui import app, ui
 
 from dashboard import persona_ui
-from dashboard.persona_ui import (AMBER, GREY, NEUTRAL, H, POLL_SECONDS, changed, clock_text, fmt, header, notice_html, parse,
-                                  pct, readiness, relative, session_chip, styles)
+from dashboard.persona_ui import (AMBER, NEUTRAL, SESSION_COLORS, H, POLL_SECONDS, car_link, changed, clock_text, fmt, header, info,
+                                  notice_html, page_head, parse, pct, readiness, relative, session_chip, session_status, styles,
+                                  transformer_of, tx_link)
 
 DEPOT_TX = 'tx-004'
 DEPOT_NAME = 'SJ Logistics depot'
 HISTORY_POINTS = 240          # 12 minutes at the 3 s poll
 DEPOT_HISTORY = deque(maxlen=HISTORY_POINTS)      # (ms, depot vans kW), server-side, shared by every tab
-REASONS = {'BOOST': 'Boost by the driver: full rate', 'DEPARTURE': 'leaving soon: kept at full rate'}
+REASONS = {'BOOST': 'Driver Boost: never slowed', 'DEPARTURE': 'Protected: leaving soon, kept at full rate'}
+STATES = {'CHARGING': 'Full rate', 'THROTTLED': 'Slowed', 'PROTECTED': 'Protected', 'BOOSTING': 'Boosting', 'READY': 'Ready'}
+CSS = '''
+.fl-stack { display:flex; gap:2px; height:14px; width:100%; border-radius:999px; overflow:hidden; background:#27272a; }
+.fl-stack > i { display:block; min-width:6px; }
+.fl-filters { display:flex; flex-wrap:wrap; gap:6px; }
+.fl-filters .q-btn { border-radius:999px; font-size:12px; padding:0 10px; min-height:26px; color:#e4e4e7; border:1px solid #3f3f46; }
+.fl-filters .q-btn.on { background:#27272a; border-color:#a1a1aa; }
+.fl-filters .q-btn .q-icon { color:var(--fl-c); font-size:10px; margin-right:6px; }
+.fl-links { display:flex; gap:8px; align-items:center; }
+'''
 VAN_COLOR, TX_COLOR = '#34d399', '#e4e4e7'
 PT_TIME_JS = ("(() => { const f = new Intl.DateTimeFormat('en-US', {timeZone: 'America/Los_Angeles', hour: 'numeric', minute: '2-digit'});"
               " return (v) => f.format(new Date(typeof v === 'object' && v !== null ? v.value : v)); })()")
@@ -60,32 +71,78 @@ def soc_bar(soc, target):
             f'<i style="width:{width:.1f}%"></i><s style="left:{tick:.1f}%"></s></div>')
 
 
+def rate_bar(s):
+    rate, top = s.get('rate_kw') or 0, s.get('max_rate_kw') or 0
+    width = max(0.0, min(100.0, 100 * rate / top)) if number(rate) and number(top) and top > 0 else 0.0
+    color = SESSION_COLORS.get(session_status(s), NEUTRAL)
+    return (f'<div class="pa-bar" role="img" aria-label="rate {fmt(rate, 1)} of {fmt(top, 1)} kW">'
+            f'<i style="width:{width:.1f}%;background:{color}"></i></div>')
+
+
 def why_text(s):
-    """Plain reason for a van's rate; '' when it simply charges."""
+    """Short reason a van is slowed or protected; '' when it simply charges."""
     if s.get('status') == 'READY':
         return ''
     if s.get('throttled'):
-        return f'slowed {fmt((s.get("throttled_seconds") or 0) / 60)} min so far to protect {s.get("transformer_id") or DEPOT_TX}'
-    return REASONS.get(s.get('protected_reason'), '')
+        minutes = round((s.get('throttled_seconds') or 0) / 60)
+        return f'Slowed{f" {minutes} min" if minutes else ""}: {s.get("transformer_id") or DEPOT_TX} near its limit'
+    if s.get('protected_reason') in REASONS:
+        return REASONS[s['protected_reason']]
+    return 'Short at departure even at full rate' if s.get('at_risk') else ''
 
 
-def van_rows_html(sessions, now=None):
+def status_counts(sessions):
+    """{status: count} in STATES order, with Boost split out of PROTECTED."""
+    counts = {k: 0 for k in STATES}
+    for s in sessions:
+        key = session_status(s)
+        if key in counts:
+            counts[key] += 1
+    return counts
+
+
+def status_bar_html(counts):
+    """One stacked bar: a segment per status, width by van count."""
+    total = sum(counts.values()) or 1
+    parts = ''.join(f'<i style="flex:{n};background:{SESSION_COLORS[k]}" title="{STATES[k]}: {n}"></i>'
+                    for k, n in counts.items() if n)
+    label = ', '.join(f'{n} {STATES[k].lower()}' for k, n in counts.items() if n) or 'no vans'
+    return f'<div class="fl-stack" role="img" aria-label="{escape(label)}" data-total="{total}">{parts}</div>'
+
+
+def van_rows_html(sessions, now=None, only=None):
+    """The van table sorted by departure; `only` keeps one status (session_status)."""
     now = now or datetime.now(timezone.utc)
-    head = ('<tr><th>Van</th><th>Charge</th><th>Departure</th><th>Rate (now / max)</th>'
+    head = ('<tr><th>Car</th><th>Van</th><th>Charge</th><th>Departure</th><th>Rate (now / max)</th>'
             '<th>Status</th><th>Ready</th><th>Why</th></tr>')
     rows = []
     for s in sorted(sessions, key=lambda s: (parse(s.get('departure_time')) or now, s.get('device_id', ''))):
+        if only and session_status(s) != only:
+            continue
         ready, color = readiness(s, now)
+        device = s.get('device_id')
         rows.append(
-            f'<tr data-device="{escape(str(s.get("device_id")))}"><td><b>{escape(str(s.get("name")))}</b>'
+            f'<tr data-device="{escape(str(device))}"><td style="white-space:nowrap">{car_link(device)} '
+            f'{tx_link(s.get("transformer_id") or transformer_of(device))}</td>'
+            f'<td><b>{escape(str(s.get("name")))}</b>'
             f'<div class="muted text-xs">{escape(str(s.get("vehicle")))} · {fmt(s.get("battery_kwh"))} kWh</div></td>'
-            f'<td style="min-width:150px">{soc_bar(s.get("soc_pct"), s.get("target_soc_pct"))}'
+            f'<td style="min-width:130px">{soc_bar(s.get("soc_pct"), s.get("target_soc_pct"))}'
             f'<div class="text-xs">{fmt(s.get("soc_pct"))} % of {fmt(s.get("target_soc_pct"))} %</div></td>'
             f'<td>{escape(clock_text(s.get("departure_time")))} PT<div class="muted text-xs">{escape(relative(s.get("departure_time"), now))}</div></td>'
-            f'<td>{fmt(s.get("rate_kw"), 1)} / {fmt(s.get("max_rate_kw"), 1)} kW</td>'
+            f'<td style="min-width:110px">{rate_bar(s)}<div class="text-xs">{fmt(s.get("rate_kw"), 1)} / {fmt(s.get("max_rate_kw"), 1)} kW</div></td>'
             f'<td>{session_chip(s)}</td><td class="text-sm" style="color:{color}">{escape(ready)}</td>'
-            f'<td class="text-xs">{escape(why_text(s)) or "–"}</td></tr>')
+            f'<td class="text-xs">{escape(why_text(s))}</td></tr>')
+    if not rows:
+        return '<div class="muted text-sm">No vans with this status right now.</div>'
     return f'<table class="pa-table">{head}{"".join(rows)}</table>'
+
+
+def next_departure(sessions, now=None):
+    """The van that leaves next and is not ready yet, or None."""
+    now = now or datetime.now(timezone.utc)
+    waiting = [(parse(s.get('departure_time')), s) for s in sessions if s.get('status') != 'READY']
+    waiting = [(t, s) for t, s in waiting if t and t >= now]
+    return min(waiting, key=lambda p: p[0])[1] if waiting else None
 
 
 def tx_series_kw(tx):
@@ -163,27 +220,40 @@ def register(sessions):
     @ui.page('/fleet')
     async def fleet(request: Request):
         styles()
+        ui.add_css(CSS)
         status = header('Fleet manager', 'Fleet', request)
-        memo, seen = {}, {'ok': False, 'at': None}
+        memo, seen = {'only': None, 'vans': []}, {'ok': False, 'at': None}
         with ui.column().classes('pa-wrap'):
-            H(f'<h2 class="pa-title">{DEPOT_NAME} · transformer {DEPOT_TX}</h2>'
-              '<div class="pa-lede">14 electric vans. GridBalance keeps vans that are about to leave at full rate and slows the others '
-              'for a few minutes when the depot transformer is near its limit.</div>')
+            with page_head(DEPOT_NAME, '14 electric vans on one transformer'):
+                links = H(tx_link(DEPOT_TX)).classes('fl-links')
             error = H('').classes('w-full')
             with ui.element('div').classes('cr-kpis'):
                 tiles = {k: tile(k, t, scope) for k, t, scope in (
-                    ('kw', 'Depot power', 'depot vans'), ('protected', 'Full rate', 'depot vans'),
-                    ('throttled', 'Slowed', 'depot vans'), ('ready', 'Ready', 'depot vans'), ('ontime', 'On time', 'depot vans only'))}
+                    ('kw', 'Depot power', 'depot vans'), ('load', f'{DEPOT_TX} load', 'whole transformer'),
+                    ('ontime', 'On time', 'depot vans only'), ('risk', 'Short at departure', 'depot vans'),
+                    ('next', 'Next departure', 'depot vans'))}
             with ui.element('div').classes('cr-card w-full'):
                 with ui.row().classes('items-center justify-between w-full no-wrap'):
-                    H(f'<h3 style="margin:0">Depot power vs. {DEPOT_TX} limit (kW)</h3>')
+                    with ui.row().classes('items-center gap-1'):
+                        H(f'<h3 style="margin:0">Depot power vs. {DEPOT_TX} limit (kW)</h3>')
+                        info(f'Green: what the depot vans draw. White: everything on {DEPOT_TX}, homes included. '
+                             'Amber: the safe limit. When the white line nears it, GridBalance slows vans that leave later.')
                     H(f'<div class="pa-legend" style="display:flex;gap:14px;font-size:12px;color:{NEUTRAL}">'
                       f'<span><i style="display:inline-block;width:18px;border-top:2px solid {VAN_COLOR};vertical-align:middle;margin-right:5px"></i>depot vans</span>'
                       f'<span><i style="display:inline-block;width:18px;border-top:2px solid {TX_COLOR};vertical-align:middle;margin-right:5px"></i>{DEPOT_TX} total load</span>'
                       f'<span><i style="display:inline-block;width:18px;border-top:2px solid {AMBER};vertical-align:middle;margin-right:5px"></i>safe limit</span></div>')
                 chart = ui.echart(kw_chart(DEPOT_HISTORY)).classes('w-full').style('height:190px')
-            with ui.element('div').classes('cr-card w-full'):
-                H('<h3>Vans by departure</h3>')
+            with ui.element('div').classes('cr-card w-full gap-2'):
+                with ui.row().classes('items-center gap-1'):
+                    H('<h3 style="margin:0">Vans by departure</h3>')
+                    info('Vans leaving soon stay at full rate. Vans leaving later may be slowed for a few minutes '
+                         'and still finish on time. Click a car number to open its car page.')
+                stack = H(status_bar_html({})).classes('w-full')
+                with ui.element('div').classes('fl-filters'):
+                    buttons = {'ALL': ui.button('All', on_click=lambda: pick('ALL')).props('flat dense no-caps')}
+                    for k, label in STATES.items():
+                        buttons[k] = ui.button(label, icon='circle', on_click=lambda k=k: pick(k)).props('flat dense no-caps') \
+                            .style(f'--fl-c:{SESSION_COLORS[k]}')
                 table = H(notice_html('fleet', False)).classes('w-full')
 
         def set_tile(key, value, unit, sub):
@@ -191,11 +261,38 @@ def register(sessions):
             v.set_content(f'<div class="v">{escape(value)}<span class="u">{escape(unit)}</span></div>')
             s.set_content(escape(sub))
 
+        def render():
+            only = memo['only']
+            for k, b in buttons.items():
+                b.classes(add='on') if (k == 'ALL' and not only) or k == only else b.classes(remove='on')
+            vans = memo['vans']
+            html = van_rows_html(vans, only=only) if vans else '<div class="muted text-sm">No vans are plugged in at the depot right now.</div>'
+            if changed(memo, 'table', html):
+                table.set_content(html)
+
+        def pick(key):
+            memo['only'] = None if key == 'ALL' else key
+            render()
+
+        def set_chart(option):
+            if changed(memo, 'chart', option):
+                chart.options.clear()
+                chart.options.update(option)
+                chart.update()
+
         async def tick():
             planner = persona_ui.SHARED.get('planner')
             reply, state = await asyncio.gather(sessions.sessions(transformer=DEPOT_TX),
                                                 planner.state() if planner else asyncio.sleep(0, result=None))
             tx = next((t for t in (state or {}).get('transformers') or [] if t.get('transformer_id') == DEPOT_TX), None)
+            plan = f' <a class="pa-chip plan" href="/agent">Agent plan · limit {pct((tx or {}).get("limit_pct"))}</a>' \
+                if (tx or {}).get('active_plan_id') else ''
+            if changed(memo, 'links', plan):
+                links.set_content(tx_link(DEPOT_TX) + plan)
+            if tx:
+                set_tile('load', fmt(tx.get('utilization_pct'), 1), '%', f'limit {pct(tx.get("limit_pct"))} · {fmt(limit_kw(tx))} kW')
+            else:
+                set_tile('load', '–', '', 'agent not answering')
             if not reply.ok:
                 error.set_content(notice_html('fleet', seen['ok'], reply.error, seen['at']))
                 if seen['ok']:
@@ -203,32 +300,30 @@ def register(sessions):
                 else:
                     status.waiting('Waiting for the fleet…')
                     table.set_content(notice_html('fleet', False))
-                option = kw_chart(DEPOT_HISTORY, tx)
-                if changed(memo, 'chart', option):
-                    chart.options.clear()
-                    chart.options.update(option)
-                    chart.update()
+                set_chart(kw_chart(DEPOT_HISTORY, tx))
                 return
             seen.update(ok=True, at=datetime.now(timezone.utc))
             error.set_content(persona_ui.load_banner_html((state or {}).get('sources')))
-            vans = reply.data
+            vans = memo['vans'] = reply.data
             s = depot_summary(vans)
             status.ok(f'{s["vans"]} vans')
-            set_tile('kw', fmt(s['total_kw'], 1), 'kW', f'of {fmt(s["max_kw"], 1)} kW if every van charged at full rate')
-            set_tile('protected', fmt(s['protected']), 'vans', 'Boost or leaving soon: never slowed')
-            set_tile('throttled', fmt(s['throttled']), 'vans', f'slowed for a few minutes to protect {DEPOT_TX}')
-            set_tile('ready', fmt(s['ready']), 'vans', 'reached their target charge')
-            short = f' · {s["at_risk"]} short at departure' if s['at_risk'] else ''
-            set_tile('ontime', fmt(s['on_time_pct']), '%', f'of {s["vans"]} depot vans ready by departure{short}')
+            set_tile('kw', fmt(s['total_kw'], 1), 'kW', f'of {fmt(s["max_kw"], 1)} kW at full rate')
+            on_time = sum(1 for v in vans if v.get('on_time') is True)
+            set_tile('ontime', fmt(s['on_time_pct']), '%', f'{on_time} of {s["vans"]} ready by departure')
+            set_tile('risk', fmt(s['at_risk']), 'vans', 'even at full rate' if s['at_risk'] else 'every van makes it')
+            nxt = next_departure(vans)
+            if nxt:
+                set_tile('next', clock_text(nxt.get('departure_time')), 'PT', f'{nxt.get("name")} · {relative(nxt.get("departure_time"))}')
+            else:
+                set_tile('next', '–', '', 'no van waiting to leave')
+            counts = status_counts(vans)
+            stack.set_content(status_bar_html(counts))
+            buttons['ALL'].set_text(f'All {len(vans)}')
+            for k, label in STATES.items():
+                buttons[k].set_text(f'{label} {counts[k]}')
             record(s['total_kw'])
-            option = kw_chart(DEPOT_HISTORY, tx, s['max_kw'])
-            if changed(memo, 'chart', option):
-                chart.options.clear()
-                chart.options.update(option)
-                chart.update()
-            html = van_rows_html(vans) if vans else '<div class="muted text-sm">No vans are plugged in at the depot right now.</div>'
-            if changed(memo, 'table', html):
-                table.set_content(html)
+            set_chart(kw_chart(DEPOT_HISTORY, tx, s['max_kw']))
+            render()
 
         ui.timer(POLL_SECONDS, tick)
         ui.timer(0.1, tick, once=True)

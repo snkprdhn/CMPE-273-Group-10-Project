@@ -14,7 +14,7 @@ from nicegui import ui
 
 from dashboard.aging import DEFAULT_AMBIENT_C, AgingLedger, aging_hours_saved
 from dashboard.fleet_data import DEMAND_CHARGE
-from dashboard.persona_ui import (AMBER, BLUE, GREEN, GREY, NEUTRAL, RED, H, POLL_SECONDS, changed, fmt, header, info, pt, styles)
+from dashboard.persona_ui import (BLUE, GREEN, GREY, RED, H, POLL_SECONDS, changed, fmt, header, info, page_head, pt, styles, tx_link)
 
 EXECUTED = ('ACTIVE', 'RELEASED', 'EXPIRED')
 KEYS = ('peak', 'energy', 'dollars', 'aging', 'ontime', 'plans')
@@ -41,6 +41,11 @@ CSS = '''
 .im-donut { display:flex; align-items:center; gap:10px; font-size:13px; color:#a1a1aa; }
 .im-donut b { display:block; font-size:20px; color:#fafafa; }
 .im-retry { font-size:13px; color:#fde68a; }
+.im-kpis { display:flex; gap:8px; align-items:center; }
+.im-kpi { background:#18181b; border:1px solid #27272a; border-radius:10px; padding:4px 12px; font-size:12px; color:#a1a1aa; white-space:nowrap; }
+.im-kpi b { font-size:16px; color:#fafafa; margin-right:4px; font-variant-numeric:tabular-nums; }
+.im-eq { display:flex; align-items:center; gap:8px; font-size:14px; color:#a1a1aa; flex-wrap:wrap; }
+.im-eq .pa-chip { font-size:14px; padding:3px 10px; }
 '''
 
 
@@ -151,7 +156,7 @@ def donut_svg(value, color, size=74):
 
 def donuts_html(drivers, vans):
     parts = []
-    for label, (value, n) in (('Home drivers', drivers), ('Depot vans', vans)):
+    for label, (value, n) in (('Home drivers', drivers), (f'Depot vans {tx_link(DEPOT_TX)}', vans)):
         sub = f'{n} sessions' if n else 'retrying'
         parts.append(f'<div class="im-donut">{donut_svg(value, GREEN)}<span><b>{fmt(value)} %</b>{label}<br>{sub}</span></div>')
     return f'<div class="im-donuts">{"".join(parts)}</div>'
@@ -171,11 +176,9 @@ def gauge_svg(share):
 
 def plans_html(plans):
     held, judged = plans['held'], plans['judged']
-    if not judged:
-        return f'<div class="im-cap">{escape(plans_caption(plans))}</div>'
     dots = ''.join(f'<span title="{"held" if i < held else "exceeded"}" style="display:inline-block;width:14px;height:14px;border-radius:50%;'
                    f'margin-right:6px;background:{GREEN if i < held else RED}"></span>' for i in range(min(judged, 12)))
-    return f'<div><div>{dots}</div><div class="im-cap" style="margin-top:6px">{escape(plans_caption(plans))}</div></div>'
+    return f'<div role="img" aria-label="{escape(plans_caption(plans))}">{dots}</div>' if judged else ''
 
 
 def tiles(kpis, aging, ambient_c, ambient_source, drivers, vans, plans, peaks=(None, None), since=STARTED):
@@ -185,28 +188,30 @@ def tiles(kpis, aging, ambient_c, ambient_source, drivers, vans, plans, peaks=(N
     peak = kpis.get('peak_avoided_kw')
     with_peak = peaks[1]
     without_peak = with_peak + peak if number(with_peak) and number(peak) else None
-    period = f'since {pt(since)} (this UI started)'
+    period = f'since {pt(since)}'
+    known = [(v, n) for v, n in (drivers, vans) if number(v) and n]
+    overall = sum(v * n for v, n in known) / sum(n for _, n in known) if known else None
     return [
-        dict(key='peak', title='Peak avoided', value=fmt(peak, 1), unit='kW', caption='Busiest minute of the last hour, managed transformers',
+        dict(key='peak', title='Peak avoided', value=fmt(peak, 1), unit='kW', caption='Busiest minute, last hour',
              tip='How much lower the busiest minute of the last hour was because GridBalance slowed some chargers. Counts only reductions '
                  'the chargers confirmed (60-second rolling mean, summed over transformers).', visual=bars_html(without_peak, with_peak)),
-        dict(key='energy', title='Energy shifted', value=fmt(kpis.get('kwh_shifted'), 1), unit='kWh', caption='Moved out of the peak in the last hour',
-             tip='Energy that was drawn later instead of during the peak. Cars still get it before they leave.',
-             visual='<div class="im-cap" style="font-size:15px;color:#e4e4e7">Delivered later, still before each car\'s ready-by time.</div>'),
+        dict(key='energy', title='Energy shifted', value=fmt(kpis.get('kwh_shifted'), 1), unit='kWh', caption='Moved out of the peak, last hour',
+             tip='Energy that was drawn later instead of during the peak. Cars still get it before their ready-by time.',
+             visual=f'<div class="im-eq">Shifting now <span class="pa-chip">{fmt(kpis.get("shed_kw"), 1)} kW</span></div>'),
         dict(key='dollars', title='Illustrative savings', value='$' + fmt(kpis.get('dollars')) if number(kpis.get('dollars')) else '–', unit='',
-             caption=f'Peak avoided × ${DEMAND_CHARGE:g} per kW-month', tip='A typical commercial demand charge applied to the peak avoided. '
-             'Illustrative, not a bill.', visual=f'<div class="im-cap">{fmt(peak, 1)} kW × ${DEMAND_CHARGE:g} = ${fmt(kpis.get("dollars"))} per month</div>'),
+             caption='Demand charge avoided, per month', tip='A typical commercial demand charge applied to the peak avoided. '
+             'Illustrative, not a bill.', visual=f'<div class="im-eq"><span class="pa-chip">{fmt(peak, 1)} kW</span>×'
+             f'<span class="pa-chip">${DEMAND_CHARGE:g} / kW-month</span></div>'),
         dict(key='aging', title='Transformer aging saved', value=fmt(saved, 2) if seen else '–', unit='hours',
-             caption=f'IEEE C57.91 hot-spot model, {period}',
-             tip=(f'Hours of insulation life not used up, comparing the managed load with the load without throttling at {fmt(ambient_c, 1)} °C ambient '
+             caption=f'IEEE C57.91 model · {period}',
+             tip=(f'Hours of insulation life not used up since this UI started, comparing the managed load with the load without throttling at {fmt(ambient_c, 1)} °C ambient '
                   f'({ambient_source}). The total only grows. Agent plans separately predicted {fmt(plans["predicted_aging"], 2)} hours for their full duration.'),
-             visual=f'<div style="display:flex;align-items:center;gap:14px">{gauge_svg(wear if seen else None)}'
-                    '<div class="im-cap">of the insulation wear the unmanaged load would have caused was avoided</div></div>'),
-        dict(key='ontime', title='Ready on time', value='', unit='', caption='Sessions on track for their ready-by time, by group',
+             visual=f'<div class="im-eq">{gauge_svg(wear if seen else None)}<span>insulation wear avoided</span></div>'),
+        dict(key='ontime', title='Ready on time', value=fmt(overall), unit='%' if number(overall) else '', caption='Sessions on track for ready-by',
              tip='Home drivers and depot vans are counted separately. A car counts as on time when the fleet projects it reaches its target by '
                  'its ready-by time at full rate.', visual=donuts_html(drivers, vans)),
         dict(key='plans', title='Plans executed', value=fmt(plans['executed']), unit='plans',
-             caption='Approved by an operator or by Auto', tip='Agent operating-limit plans that were approved. A plan is verified when it '
+             caption=plans_caption(plans), tip='Agent operating-limit plans approved by an operator or by Auto. A plan is verified when it '
              'ends and the planner compares the observed peak with the lowered limit.', visual=plans_html(plans)),
     ]
 
@@ -219,6 +224,14 @@ def throughput(scalars):
     return f'Throughput: {fmt(rate)} events/s · {fmt(total if number(total) else None)} telemetry events processed in total'
 
 
+def throughput_html(scalars):
+    """Two KPI chips: events per second and telemetry events processed in total."""
+    rate = next((v for v in (scalars.get('producer_rate'), scalars.get('kafka_in')) if number(v)), None)
+    total = scalars.get('telemetry_total')
+    return (f'<div class="im-kpis" role="img" aria-label="{escape(throughput(scalars))}"><span class="im-kpi"><b>{fmt(rate)}</b>events/s</span>'
+            f'<span class="im-kpi"><b>{fmt(total if number(total) else None)}</b>telemetry events processed</span></div>')
+
+
 def register(data, planner, sessions):
     @ui.page('/impact')
     async def impact():
@@ -227,11 +240,13 @@ def register(data, planner, sessions):
         status = header('Impact', 'Impact')
         memo, cards = {}, {}
         with ui.column().classes('pa-wrap'):
-            with ui.row().classes('items-baseline justify-between w-full no-wrap'):
-                H('<h2 class="pa-title">What managed charging achieved</h2>')
-                retry = ui.label('').classes('im-retry').props('role=status')
-            H('<div class="pa-lede">GridBalance keeps neighborhood transformers within safe limits while EVs are still ready on time.</div>')
-            rate_line = ui.label(throughput({})).classes('im-cap').props('id=impact-throughput')
+            with page_head('What managed charging achieved', 'Transformers stay in safe limits; cars still leave on time.'):
+                with ui.row().classes('items-center gap-3 no-wrap'):
+                    retry = ui.label('').classes('im-retry').props('role=status')
+                    rate_line = H(throughput_html({})).props('id=impact-throughput')
+                    info('Figures come from this demo\'s live data: Prometheus load, the Action service\'s confirmed throttles, the planner '
+                         'agent and the fleet simulator. Throughput counts every telemetry event written to Kafka and read by Flink. '
+                         'Dollars and aging hours are illustrative engineering estimates, not utility billing.')
             with ui.element('div').classes('im-grid'):
                 for key in KEYS:
                     with ui.element('div').classes('im-tile').props(f'id=impact-{key}'):
@@ -242,8 +257,6 @@ def register(data, planner, sessions):
                         caption = ui.label('').classes('im-cap')
                         visual = H('').classes('im-vis')
                         cards[key] = (title, tip, value, caption, visual)
-            H('<div class="pa-ex">Figures come from this demo\'s live data: Prometheus load, the Action service\'s confirmed throttles, '
-              'the planner agent and the fleet simulator. Dollars and aging hours are illustrative engineering estimates, not utility billing.</div>')
 
         async def tick():
             state, drivers, vans = await asyncio.gather(planner.state(), sessions.sessions(role='DRIVER'),
@@ -255,8 +268,8 @@ def register(data, planner, sessions):
             rows = tiles(data.kpis() if getattr(data, 'api_good_at', None) is not None else {}, aging, temp, source,
                          on_time_share(drivers.data) if drivers.ok else (None, 0), on_time_share(vans.data) if vans.ok else (None, 0),
                          plan_figures(state['plans']), (None, peak_kw(data)))
-            rate_line.set_text(throughput(getattr(data, 'scalars', None) or {}))
-            retry.set_text(f'{", ".join(missing).capitalize()} not answering, retrying. Missing figures show –.' if missing else '')
+            rate_line.set_content(throughput_html(getattr(data, 'scalars', None) or {}))
+            retry.set_text(f'{", ".join(missing).capitalize()} not answering, retrying.' if missing else '')
             if not missing:
                 status.ok('All sources live')
             elif len(missing) == 3:

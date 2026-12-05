@@ -45,10 +45,10 @@ def test_an_approved_plan_shows_a_strip_a_step_limit_and_retargets_the_rush(page
     banner.get_by_role('button', name='Approve').click()
     expect(page.get_by_text('Plan approved.')).to_be_visible(timeout=5000)
     expect(strip).to_be_visible(timeout=5000)
-    expect(strip).to_contain_text(re.compile(r'Agent plan active:\s*tx-003 · safe limit lowered to 80\.8 % \(heat forecast\) until \d{1,2}:\d\d [AP]M PT'))
-    expect(strip.get_by_role('link', name='Open agent →')).to_have_attribute('href', '/agent')
+    expect(strip).to_contain_text(re.compile(r'Agent limits\s*tx-003 · 80\.8 %'))
+    expect(strip.get_by_role('link', name='Manage in Agent →')).to_have_attribute('href', '/agent')
     expect(banner).not_to_be_visible(timeout=8000)
-    assert abs(strip.bounding_box()['height'] - banner_height) <= 2, (strip.bounding_box(), banner_height)     # same slim strip as the banner
+    assert strip.bounding_box()['height'] <= banner_height + 2, (strip.bounding_box(), banner_height)          # one compact row, no taller than the banner
 
     detail = page.locator('.cr-detail')
     expect(detail).to_have_attribute('aria-label', re.compile('tx-003 +load and actions'), timeout=8000)
@@ -61,7 +61,7 @@ def test_an_approved_plan_shows_a_strip_a_step_limit_and_retargets_the_rush(page
     expect(page.get_by_text('tx-003 · critical · 97 % of 100 kW · agent limit 80.8 %')).to_be_visible(timeout=8000)
     page.get_by_role('tab', name='Grid operations').click()
 
-    strip.get_by_role('button', name='Release').click()
+    strip.get_by_role('button', name='Release tx-003').click()
     expect(page.get_by_text('Plan released: the default 95 % limit applies again.')).to_be_visible(timeout=5000)
     expect(strip).not_to_be_visible(timeout=5000)
     page.wait_for_function('''el => (getElement(el).chart.getOption().series[0].markLine.data || [])

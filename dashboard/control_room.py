@@ -9,13 +9,16 @@ import os
 from fastapi import Request
 from nicegui import app, background_tasks, ui
 
-from dashboard import control_charts as charts, persona_ui
-from dashboard.fleet_data import COUNTED, DEMAND_CHARGE, FleetData, HELD_STATES, NAMEPLATE, SETTLED, charger_state, epoch, from_environment, partition_chargers, throttling_actions
+from dashboard import control_charts as charts, geo, persona_ui
+from dashboard.fleet_data import band as band_of, COUNTED, DEMAND_CHARGE, FleetData, HELD_STATES, NAMEPLATE, SETTLED, charger_state, epoch, from_environment, partition_chargers, throttling_actions
 
 CSS = '''
 body.cr { background:#09090b; color:#e4e4e7; }
 .cr .q-header { background:#18181b; color:#e4e4e7; border-bottom:1px solid #27272a; }
-.cr-wrap { max-width:1760px; width:100%; margin:auto; padding:0 22px 72px; gap:8px; }
+.cr-wrap { max-width:1760px; width:100%; margin:auto; padding:0 22px 96px; gap:8px; }      /* the fixed chaos dock never covers content */
+.cr .cr-map { height:max(320px, calc(100vh - 400px)); border-radius:8px; background:#09090b; }
+.cr-map .leaflet-tile-pane { filter:invert(1) hue-rotate(180deg) grayscale(.5) brightness(.65) contrast(.9); }      /* light OSM tiles, dark theme */
+.cr-plan .q-btn.pa-chip { min-height:22px; padding:0 8px; }
 .cr-card { background:#18181b; border:1px solid #27272a; border-radius:10px; padding:10px 14px; box-shadow:none; }
 .cr .nicegui-content { padding:6px 16px 0; }
 .cr .cr-link { min-height:22px; padding:0 4px; }
@@ -66,7 +69,7 @@ body.cr { background:#09090b; color:#e4e4e7; }
 .cr .cr-fleet.nicegui-echart { height:166px !important; }
 .cr-log { max-height:224px; }
 @media(max-height:760px) {
-  .cr-wrap { gap:6px; padding-bottom:60px; } .cr .nicegui-content { padding-top:4px; } .cr .q-tab-panel { padding-top:6px; gap:6px; }
+  .cr-wrap { gap:6px; padding-bottom:72px; } .cr .nicegui-content { padding-top:4px; } .cr .q-tab-panel { padding-top:6px; gap:6px; }
   .cr .q-tab { min-height:30px; } .cr-card { padding:6px 12px; } .cr-card h3 { margin-bottom:2px; }
   .cr-kpi { padding:3px 12px 2px; } .cr-kpi .v { font-size:19px; } .cr-kpi .s { font-size:11px; line-height:1.2; } .cr-kpi .k { font-size:10px; }
   .cr .cr-topo.nicegui-echart { height:156px !important; } .cr .cr-detail.nicegui-echart { height:150px !important; } .cr-kpi .nicegui-echart, .cr-hint { display:none; }
@@ -409,7 +412,7 @@ def flow_html(summary, scalars, active):
     return '<div class="cr-flow">' + '<div class="cr-arrow"></div>'.join(stages) + rail + '</div>'
 
 
-TAB_OPS, TAB_PIPE, TAB_DEV = 'Grid operations', 'Pipeline health', 'Devices (1,000)'
+TAB_OPS, TAB_MAP, TAB_PIPE, TAB_DEV = 'Grid operations', 'Map', 'Pipeline health', 'Devices (1,000)'
 
 
 def column(name, label, sortable=True, align='left'):
@@ -520,6 +523,135 @@ def throttled_by_transformer(actions):
     return held
 
 
+# shortcut: keyless OSM tiles darkened by CSS; dark CARTO tiles need an API key, switch once one is in a Secret.
+MAP_TILES = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png'
+MAP_ATTRIBUTION = '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+TX_BAR = 160      # px: each transformer node is a 0-100 % capacity bar
+
+
+def loop_topology(transformers, throttled=None, selected=None, motion=True, actions=None, compact=False, limits=None, charging=None):
+    """The closed loop of the managed transformers only: grid, transformers, their chargers, the control saga.
+
+    A transformer is a capacity bar filled to its load % in its band colour, with a tick at its safe limit (blue when an
+    agent plan lowered it; `limits` maps a transformer to that critical %). Feeder width follows net kW and the line to
+    the chargers carries the EV kW. A charger node counts throttled and (`charging`, None when the charger list is not
+    loaded) charging chargers; the saga node names the stage of the selected, else the newest, action. The series count
+    is fixed so an update merges. The node value stays [x, y, load %] so the chart's aria text names each load.
+    """
+    P, X = charts.PALETTE, charts.STAGE_X
+    throttled, limits = throttled or {}, limits or {}
+    in_flight, held = charts.loop_state(actions or [])
+    height = 16 if compact else 20
+    shown = sorted(n for n, t in transformers.items() if t.get('managed'))
+    rows = [t for t in transformers.values() if t.get('net') is not None]
+    capacity = sum(t['capacity'] or 0 for t in rows)
+    total = sum(t['net'] for t in rows) / capacity * 100 if capacity else None
+    solar = sum(t.get('solar') or 0 for t in rows)
+    source, saga = [X['source'], 50], [X['saga'], 50]
+    nodes, pulses, bars, feeders, telemetry, commands, acks = [], [], [], [], [], [], []
+    for key, text in (('source', 'GRID + SOLAR'), ('transformer', 'LOAD VS SAFE LIMIT'), ('charger', 'EV CHARGERS'), ('saga', 'CONTROL SAGA')):
+        nodes.append(dict(name=f'heading {text}', value=[X[key], 103, None], symbolSize=0, silent=True,
+                          label=dict(show=True, color=P['muted'], fontSize=9, fontWeight='bold', formatter=text), tooltip=dict(show=False)))
+    nodes.append(dict(name='Grid + Solar', value=source + [None if total is None else round(total, 1)], symbolSize=[176, height + 12], symbol='roundRect',
+                      itemStyle=dict(color=P['sky'], borderColor='#e4e4e7', borderWidth=2),
+                      label=dict(show=True, color='#09090b', fontWeight='bold', fontSize=10, lineHeight=12, width=166, overflow='truncate',
+                                 formatter=('Grid –' if total is None else f'Grid {total:.0f}%') + f'\nSolar {solar:,.0f} kW' + (' (no output)' if solar < .5 else '')),
+                      tooltip=dict(formatter='Substation load and fleet solar generation, all 25 transformers')))
+    widest = max((abs(transformers[n].get('net') or 0) for n in shown), default=0)
+    for i, name in enumerate(shown):
+        t = transformers[name]
+        y = 50 if len(shown) == 1 else round(94 - i * 88 / (len(shown) - 1), 2)
+        pct, limit = t.get('utilization'), limits.get(name)
+        safe = charts.NAMEPLATE_PCT if limit is None else limit
+        band = t.get('band') or band_of(pct)
+        color = charts.BAND_COLORS.get(band, charts.BAND_COLORS['unknown'])
+        point = [X['transformer'], y]
+        tip = (f'{escape(name)}: ' + ('no data' if pct is None else f'{pct:.0f}% of {t.get("capacity") or 0:.0f} kW · {t.get("net") or 0:.0f} kW net')
+               + f'<br>safe limit {safe:.1f}%' + (' (agent plan)' if limit is not None else ' (nameplate)'))
+        picked = name == selected
+        track = dict(name=name, value=point + [None if pct is None else round(pct, 1)], symbol='roundRect', symbolSize=[TX_BAR, height + 2],
+                     itemStyle=dict(color='#27272a', borderColor='#ffffff' if picked else color, borderWidth=2 if picked else 1), tooltip=dict(formatter=tip))
+        (pulses if band == 'critical' and motion else nodes).append(track)
+        fill = TX_BAR * min(max(pct or 0, 0), 100) / 100
+        if fill >= 1:
+            bars.append(dict(name=name, value=point, symbol='rect', symbolSize=[round(fill, 1), height - 2], symbolOffset=[round((fill - TX_BAR) / 2, 1), 0],
+                             itemStyle=dict(color=color, opacity=.8), tooltip=dict(formatter=tip)))
+        bars.append(dict(name=name, value=point, symbol='rect', symbolSize=[3, height + 8], symbolOffset=[round(TX_BAR * (min(safe, 100) / 100 - .5), 1), 0],
+                         silent=True, itemStyle=dict(color=P['sky'] if limit is not None else '#e4e4e7')))
+        bars.append(dict(name=name, value=point, symbolSize=0, tooltip=dict(formatter=tip),      # the label takes clicks too: same name
+                         label=dict(show=True, color='#fafafa', fontWeight='bold', fontSize=11, textShadowColor='#09090b', textShadowBlur=4,
+                                    formatter=f'{name}  ' + ('–' if pct is None else f'{pct:.0f}%') + f' / {safe:g}%')))
+        net = abs(t.get('net') or 0)
+        feeders.append(dict(coords=[source, point], lineStyle=dict(color=color, width=round(1 + 4 * net / widest, 1) if widest else 1)))
+        count = throttled.get(name, 0)
+        charger = [X['charger'], y]
+        on = None if charging is None else charging.get(name, 0)
+        nodes.append(dict(name=f'{name} chargers', value=charger + [count], symbolSize=[112, height + 10], symbol='roundRect',
+                          itemStyle=dict(color=P['amber'] if count else '#3f3f46', borderColor='#27272a', borderWidth=1),
+                          label=dict(show=True, color='#09090b' if count else P['text'], fontSize=10, lineHeight=12, fontWeight='bold' if count else 'normal',
+                                     formatter=f'{count} throttled' + ('' if on is None else f'\n{on} charging')),
+                          tooltip=dict(formatter=f'{escape(name)} EV chargers: {count} throttled' + ('' if on is None else f', {on} charging'))))
+        feeders.append(dict(coords=[point, charger], lineStyle=dict(color=P['amber'] if count else '#52525b'),
+                            label=dict(show=True, position='middle', formatter=f'EV {t.get("ev") or 0:,.0f} kW', color=P['muted'], fontSize=10)))
+        telemetry.append(dict(coords=[charger, saga]))
+        action = in_flight.get(name)
+        if action:
+            status = action.get('status')
+            if status in charts.COMMANDING:
+                commands.append(dict(coords=[saga, charger], lineStyle=dict(width=2.5, opacity=.95, type='solid')))
+            elif status in charts.ENFORCING:
+                commands.append(dict(coords=[saga, charger], lineStyle=dict(width=1.3, opacity=.55, type='dashed')))
+            if int(action.get('acknowledged_device_count') or 0) > 0:
+                acks.append(dict(coords=[charger, saga]))
+    n = len(in_flight) + len(held)
+    focus = selected if selected in in_flight or selected in held else next(iter(in_flight), None) or min(held, default=None)
+    stage = None if focus is None else 'safe hold' if focus in held else SHORT.get(in_flight[focus].get('status'), str(in_flight[focus].get('status')).replace('_', ' ').lower())
+    nodes.append(dict(name='Control saga', value=saga + [n], symbolSize=[124, 46], symbol='roundRect',
+                      itemStyle=dict(color=P['red'] if held else P['amber'] if n else '#3f3f46', borderColor='#e4e4e7' if n else '#27272a', borderWidth=2 if n else 1),
+                      label=dict(show=True, color='#09090b' if n else P['text'], fontWeight='bold', fontSize=11, lineHeight=13,
+                                 formatter='Control saga\n' + ('idle' if focus is None else f'{focus} · {stage}') + (f'\n+{n - 1} more' if n > 1 else '')),
+                      tooltip=dict(formatter='Control saga: plans, outbox, fenced commands and acks')))
+
+    def lines(data, color, width, opacity, curve=0, effect=None):
+        return dict(type='lines', coordinateSystem='cartesian2d', silent=True, z=1 if effect is None else 2,
+                    effect=dict(show=bool(effect) and motion, period=2.5, trailLength=0, symbol='arrow', symbolSize=7, color=effect or color),
+                    lineStyle=dict(color=color, width=width, opacity=opacity, curveness=curve), data=data)
+    feeder_series = lines(feeders, '#52525b', 1.5, .55)
+    feeder_series['effect'] = dict(show=motion, period=4, trailLength=0, symbolSize=4, color='#e4e4e7')
+    return dict(animation=False, backgroundColor='transparent', aria=dict(enabled=True),
+                tooltip=dict(trigger='item', backgroundColor='#09090b', borderColor=P['line'], textStyle=dict(color=P['text'])),
+                grid=dict(charts.GRID), xAxis=dict(type='value', min=0, max=100, show=False), yAxis=dict(type='value', min=0, max=charts.Y_MAX, show=False),
+                series=[feeder_series,
+                        lines(telemetry, charts.TELEMETRY, 1, .5),
+                        lines(commands, P['amber'], 2, .9, .3, effect=P['amber']),
+                        lines(acks, P['green'], 2, .9, .3, effect=P['green']),
+                        dict(type='scatter', z=3, data=nodes),
+                        dict(type='effectScatter', z=4, rippleEffect=dict(scale=1.7, brushType='stroke', period=3), data=pulses),
+                        dict(type='scatter', z=5, data=bars)])
+
+
+def others_text(transformers):
+    """'+20 others OK' (or '+20 others · 2 watch') for the transformers the topology leaves out: the unmanaged ones."""
+    others = [t for t in transformers.values() if not t.get('managed')]
+    watch = sum(t.get('band') in ('warning', 'critical') for t in others)
+    return f'+{len(others)} others ' + (f'· {watch} watch' if watch else 'OK')
+
+
+def marker_style(t, selected=False, plan=False):
+    """Leaflet circleMarker options: colour by band, radius by load %, white ring when selected, blue ring under an agent limit."""
+    pct = t.get('utilization')
+    color = charts.BAND_COLORS.get(t.get('band') or band_of(pct), charts.BAND_COLORS['unknown'])
+    return dict(radius=5 + round(min(max(pct or 0, 0), 120) / 10), color='#fafafa' if selected else persona_ui.BLUE if plan else '#09090b',
+                weight=3 if selected or plan else 1, fillColor=color, fillOpacity=.85 if t.get('managed') else .45)
+
+
+def marker_tip(name, t, throttled=0, limit=None):
+    pct = t.get('utilization')
+    safe = charts.NAMEPLATE_PCT if limit is None else limit
+    return (f'<b>{escape(name)}</b> · ' + ('no data' if pct is None else f'{pct:.0f}% load') + f'<br>limit {safe:.1f}%' + (' (agent)' if limit is not None else '')
+            + (f'<br>{throttled} throttled' if t.get('managed') else '<br>monitor-only'))
+
+
 class PlanFeed:
     """The planner as the proposal banner sees it. Every state the banner reads is also handed to `on_state`, so the
     plan strip, the bands and the charts of /live reuse that read instead of polling the planner again."""
@@ -563,8 +695,9 @@ def register(planner=None):
         ui.add_css(CSS)
         ui.add_css(persona_ui.CSS)
         ui.query('body').classes('cr')
+        ui.add_css(persona_ui.PAGE_CSS)
         ui.colors(primary='#94a3b8')
-        state = {'selected': None, 'pinned': False, 'message': '', 'requested': None, 'reduced': False, 'compact': False, 'tab': TAB_OPS, 'tx_detail': None, 'signatures': {}, 'rush_manual': False, 'rush_lock': None, 'log_tx_only': False, 'sending': False, 'dock_enabled': True}
+        state = {'wanted': request.query_params.get('tx'), 'selected': None, 'pinned': False, 'message': '', 'requested': None, 'reduced': False, 'compact': False, 'tab': TAB_OPS, 'tx_detail': None, 'signatures': {}, 'rush_manual': False, 'rush_lock': None, 'log_tx_only': False, 'sending': False, 'dock_enabled': True}
         charts_ = {}
 
         with ui.dialog().props('transition-duration=0 aria-label="Action causal audit"') as audit, ui.card().classes('cr-card w-full').style('max-width:680px;background:#18181b;color:#e4e4e7;border:1px solid #3f3f46'):
@@ -593,7 +726,7 @@ def register(planner=None):
 
             with ui.row().classes('w-full items-center no-wrap gap-4'):
                 with ui.tabs().props('dense align=left no-caps').classes('grow') as tabs:
-                    for name in (TAB_OPS, TAB_TX, TAB_DEV, TAB_PIPE):
+                    for name in (TAB_OPS, TAB_MAP, TAB_TX, TAB_DEV, TAB_PIPE):
                         ui.tab(name)
                 clock = ui.label('').classes('muted text-sm cr-clock')
                 ui.link('Operations console', '/operator')
@@ -605,8 +738,9 @@ def register(planner=None):
                                 with ui.row().classes('items-center justify-between w-full no-wrap'):
                                     H('<h3>Closed-loop topology</h3>')
                                     H('<span class="muted cr-hint">click a transformer · <b style="color:#22d3ee">telemetry</b> · <b style="color:#fbbf24">commands / caps</b> · <b style="color:#34d399">acks</b></span>')
-                                    all_link = ui.button('View all 25 transformers →', on_click=lambda: tabs.set_value(TAB_TX)).props('flat dense no-caps color=info').classes('text-sm cr-link')
-                                charts_['topology'] = ui.echart(charts.topology({}), on_point_click=lambda e: pick(e)).classes('w-full cr-topo')
+                                    all_link = ui.button('+20 others OK', on_click=lambda: tabs.set_value(TAB_TX)).props('flat dense no-caps color=info').classes('text-sm cr-link')
+                                    all_link.tooltip('Unmanaged transformers: monitor-only, listed in the Transformers tab')
+                                charts_['topology'] = ui.echart(loop_topology({}), on_point_click=lambda e: pick(e)).classes('w-full cr-topo')
                             with ui.element('div').classes('cr-card'):
                                 saga = H('')
                             with ui.element('div').classes('cr-card'):
@@ -626,6 +760,22 @@ def register(planner=None):
                             with ui.element('div').classes('cr-card'):
                                 H('<h3>Fleet load and capacity, kW</h3>')
                                 charts_['load'] = ui.echart(charts.fleet_load([])).classes('w-full cr-fleet')
+                with ui.tab_panel(TAB_MAP):
+                    with ui.element('div').classes('cr-card'):
+                        with ui.row().classes('items-center justify-between w-full no-wrap'):
+                            H('<h3>Grid map</h3>')
+                            H('<span class="muted cr-hint">click a marker to select it · size shows load · synthetic locations</span>')
+                        grid_map = ui.leaflet(center=geo.SJSU, zoom=14).classes('w-full cr-map')
+                        grid_map.clear_layers()
+                        grid_map.tile_layer(url_template=MAP_TILES, options={'attribution': MAP_ATTRIBUTION, 'maxZoom': 19})
+                        grid_map.on('map-click', lambda e: on_map_click(e))
+                        grid_map.on('init', lambda: map_init())
+                        with ui.row().classes('items-center justify-between w-full'):
+                            map_info = H('').style('font-size:13px')
+                            H(' '.join(persona_ui.badge(text, color) for text, color in (('normal', persona_ui.GREEN), ('warning', persona_ui.AMBER),
+                                                                                         ('critical', persona_ui.RED), ('agent limit', persona_ui.BLUE)))
+                              + ' <span class="muted text-xs">faded: monitor-only</span>')
+                    markers = {}
                 with ui.tab_panel(TAB_TX):
                     with ui.element('div').classes('cr-card'):
                         with ui.row().classes('items-center gap-3 w-full'):
@@ -775,6 +925,39 @@ def register(planner=None):
             if name in data.tx:
                 await choose(name)
 
+        async def on_map_click(event):
+            point = (event.args or {}).get('latlng') or {}
+            try:
+                name = geo.nearest((float(point['lat']), float(point['lng'])), data.tx, float(event.args.get('zoom', 14)))
+            except (KeyError, TypeError, ValueError):
+                return                     # a malformed browser event selects nothing
+            if name:
+                await choose(name)
+
+        def map_init():
+            """Frame every marker and bind the tooltips as soon as the map exists in the browser."""
+            spots = list(geo.positions(data.tx or DOCK_TARGETS).values())
+            grid_map.run_map_method('fitBounds', [[min(p[0] for p in spots), min(p[1] for p in spots)], [max(p[0] for p in spots), max(p[1] for p in spots)]], {'padding': [24, 24]})
+            refresh()
+
+        def refresh_map(selected):
+            throttled = throttled_by_transformer(data.actions)
+            for name in sorted(data.tx):
+                t, limit = data.tx[name], (data.active_plan(name) or {}).get('critical')
+                style, tip = marker_style(t, name == selected, limit is not None), marker_tip(name, t, throttled.get(name, 0), limit)
+                layer = markers.get(name)
+                if layer is None:
+                    layer = markers[name] = grid_map.generic_layer(name='circleMarker', args=[list(geo.position(name)), style])
+                layer.args[1] = style                            # re-sent if the map initialises later
+                if grid_map.is_initialized and changed(state['signatures'], f'marker-{name}', (style, tip)):
+                    layer.run_method('setStyle', style)
+                    layer.run_method('unbindTooltip')
+                    layer.run_method('bindTooltip', tip)
+            t = data.tx.get(selected)
+            map_info.set_content('' if not t else f'<b>{escape(selected)}</b> · {fmt(t.get("utilization"))} % of {fmt(t.get("capacity"))} kW · '
+                                 f'{escape(str(t.get("band") or "unknown"))} · {throttled.get(selected, 0)} throttled · '
+                                 + ('managed' if t.get('managed') else 'monitor-only'))
+
         async def on_select(event):
             if event.value and event.value != state['selected']:      # programmatic updates already match the state
                 await choose(event.value)
@@ -827,20 +1010,22 @@ def register(planner=None):
             """Each planner state the banner reads: remember the plans (bands, charts, rush target) and redraw the strip."""
             data.set_plans(planner_state)
             plans = sorted((p for p in (data.active_plan(n) for n in data.plans) if p), key=lambda p: p['transformer'])
-            key = [(p['plan_id'], plan_text(p)) for p in plans[:3]]
+            key = [(p['plan_id'], p['transformer'], fmt(p['critical'], 1), plan_text(p)) for p in plans]
             if not changed(state['signatures'], 'plan_strip', (key, data.planner_available)):
                 return
             plan_strip.clear()
             plan_strip.set_visibility(bool(key))
             with plan_strip:
                 ui.icon('smart_toy', size='18px').style('color:#38bdf8')
-                ui.label(f'Agent plan{"s" if len(key) > 1 else ""} active:').classes('font-bold')
-                for plan_id, text in key:
-                    ui.label(text)
-                    ui.button('Release', on_click=lambda i=plan_id: release(i)).props('dense no-caps color=light-blue-4 text-color=grey-10')
+                ui.label('Agent limits').classes('font-bold')
+                for plan_id, tx, limit, text in key:
+                    with ui.row().classes('items-center gap-0 no-wrap'):
+                        ui.button(f'{tx} · {limit} %', on_click=lambda t=tx: choose(t)).props('flat dense no-caps').classes('pa-chip tx').tooltip(text)
+                        ui.button(icon='close', on_click=lambda i=plan_id: release(i)).props(
+                            f'flat dense round size=xs color=light-blue-3 aria-label="Release {escape(tx)}"').tooltip('Release: back to the 95 % limit')
                 if data.planner_available is False:
                     ui.label('(agent unreachable, last known)').classes('muted')
-                ui.link('Open agent →', '/agent')
+                ui.link('Manage in Agent →', '/agent')
 
         async def release(plan_id):
             reply = await planner.release(plan_id)
@@ -929,8 +1114,8 @@ def register(planner=None):
 
         def refresh():
             cloud_cover.set_visibility(bool(data.unmanaged_history))
-            if state['tab'] == TAB_OPS and any(a.get('status') in SETTLED for a in data.actions):
-                data.watch_devices()
+            if state['tab'] == TAB_OPS:
+                data.watch_devices()       # charger counts on the topology
             s, sc = data.summary(), data.scalars
             totals, now = s['totals'], datetime.now(timezone.utc)
             age = data.age()
@@ -958,6 +1143,8 @@ def register(planner=None):
             if changed(state['signatures'], 'load', fleet_opt):
                 charts_['load'].options.clear(); charts_['load'].options.update(fleet_opt); charts_['load'].update()
             names = sorted(data.tx)
+            if state['wanted'] in data.tx:          # /live?tx=tx-004 opens on that transformer
+                state.update(selected=state['wanted'], pinned=True, wanted=None)
             if not state['pinned']:
                 incident = next((n for n in names if data.tx[n]['incident'] or data.tx[n]['band'] == 'critical'), None)
                 state['selected'] = incident or state['selected'] or (names[0] if names else None)
@@ -974,7 +1161,15 @@ def register(planner=None):
             data.select(selected)      # renew on every tick: an idle tab keeps its transformer's /loads polling alive
             if selected and state['requested'] != selected:
                 background_tasks.create(ensure(selected), name=f'loads-{selected}')
-            topology = charts.topology(data.tx, throttled_by_transformer(data.actions), selected, motion=not state['reduced'], actions=data.actions, compact=state['compact'])
+            limits = {n: data.active_plan(n)['critical'] for n in heroes if data.active_plan(n)}
+            charging = None
+            if active_c:
+                charging = {}
+                for c in active_c:
+                    if (c.get('power') or 0) > 0:
+                        charging[c['tx']] = charging.get(c['tx'], 0) + 1
+            topology = loop_topology(data.tx, throttled_by_transformer(data.actions), selected, motion=not state['reduced'], actions=data.actions,
+                                     compact=state['compact'], limits=limits, charging=charging)
             if changed(state['signatures'], 'topology', topology):
                 charts_['topology'].options.clear(); charts_['topology'].options.update(topology); charts_['topology'].update()
             rows, source = data.history(selected)
@@ -987,7 +1182,9 @@ def register(planner=None):
             tx_spared = charger_counts([c for c in active_c if c['tx'] == selected], data.actions)['Spared'] if active_c and selected else None
             pending_pct = data.trigger_pct(pending) if pending else None
             saga.set_content(saga_steps(pending, pending_pct, selected or '', spared=tx_spared, limit=saga_limit(pending, pending_pct, plan)))
-            all_link.set_text(f'View all {len(data.tx) or 25} transformers →')
+            all_link.set_text(others_text(data.tx))
+            if state['tab'] == TAB_MAP:
+                refresh_map(selected)
             filter_tx = selected if state['log_tx_only'] and selected else None
             log_filter.set_text(f'{filter_tx} only' if filter_tx else 'All heroes')
             log_actions = [a for a in data.actions if not filter_tx or a.get('transformer_id') == filter_tx][:12]

@@ -75,6 +75,17 @@ New since 2026-12-04: `/home` cards "Failure and recovery" (restart a Kafka brok
 
 Backup demo video: `.tools/demo-video/gridbalance-demo.webm` (2:33), recorded by `.tools/demo-video/record.py`.
 
+### UI redesign (2026-12-05)
+
+Less text, shared cross-page links (`persona_ui.tx_link`, `car_link`, car numbers `EV 004-07`, `page_head`).
+`/home` is a 3x3 use-case grid with steppers, with details in tooltips. `/live` accepts `?tx=`. Its topology shows only the
+5 managed transformers (load vs limit bars, kW edges, throttled/charging counts), and a new Map tab (Leaflet, OSM tiles
+darkened by CSS) selects a transformer on click. The map was removed from `/agent`. `/driver` without a device lists all
+70 cars grouped by depot and transformer. `/fleet` has status filters and per-van reasons. Google Maps and the dark CARTO
+tiles were not used: both need an API key. Verified: `.tools/dashboard-test-venv/bin/python -m pytest -q
+--ignore=tests/dashboard/test_browser.py tests/dashboard`: 202 passed. UI `ui@sha256:89552471...` deployed on AKS,
+`tools.demo_check` 29 PASS. `/home` use cases were not re-run after this rollout.
+
 ## Deployed on AKS (last recorded rollout, 2026-12-05)
 
 | Deployment | Image |

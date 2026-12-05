@@ -510,3 +510,53 @@ def proposal_banner(planner):
     ui.timer(POLL_SECONDS, tick)
     ui.timer(0.3, tick, once=True)
     return box
+
+
+# ---- shared cross-page vocabulary ------------------------------------------------------------------------------
+# One car number and one link per entity on every page, so a transformer, a car or a plan opens the same view anywhere.
+PAGE_CSS = '''
+.pa-chip { display:inline-flex; align-items:center; gap:4px; padding:1px 8px; border-radius:6px; font-size:12px; font-weight:600;
+  background:#27272a; color:#e4e4e7; text-decoration:none; white-space:nowrap; font-variant-numeric:tabular-nums; }
+.pa-chip:hover { background:#3f3f46; color:#fafafa; }
+.pa-chip.tx { color:#7dd3fc; } .pa-chip.car { color:#e4e4e7; } .pa-chip.plan { color:#fde68a; }
+.pa-pagehead { display:flex; align-items:flex-end; justify-content:space-between; gap:16px; width:100%; }
+.pa-pagehead h1 { font-size:22px; font-weight:700; margin:0; color:#fafafa; line-height:1.2; }
+.pa-pagehead p { font-size:14px; color:#a1a1aa; margin:2px 0 0; }
+'''
+
+
+def car_no(device_id):
+    """'ev-004-07' -> 'EV 004-07': the car number shown everywhere; its first three digits are its transformer."""
+    return 'EV ' + str(device_id)[3:].upper() if str(device_id).startswith('ev-') else str(device_id or '–')
+
+
+def transformer_of(device_id):
+    """'ev-004-07' -> 'tx-004'."""
+    return 'tx-' + str(device_id)[3:6]
+
+
+def tx_href(tx):
+    return f'/live?tx={escape(str(tx))}'
+
+
+def car_href(device_id):
+    return f'/driver?device={escape(str(device_id))}'
+
+
+def tx_link(tx):
+    """HTML chip linking a transformer to its live view."""
+    return f'<a class="pa-chip tx" href="{tx_href(tx)}">{escape(str(tx))}</a>'
+
+
+def car_link(device_id, label=None):
+    """HTML chip linking a car number to its driver page."""
+    return f'<a class="pa-chip car" href="{car_href(device_id)}">{escape(label or car_no(device_id))}</a>'
+
+
+def page_head(title, lede=''):
+    """The same title row on every page: a heading and one short line, no paragraphs."""
+    ui.add_css(PAGE_CSS)
+    with ui.element('div').classes('pa-pagehead') as row:
+        with ui.element('div'):
+            ui.html(f'<h1>{escape(title)}</h1>' + (f'<p>{escape(lede)}</p>' if lede else ''), sanitize=False)
+    return row
