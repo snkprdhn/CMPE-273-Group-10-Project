@@ -190,6 +190,8 @@ def test_knobs_validate_and_bursts_expire():
 def test_demand_is_deterministic_and_solar_is_generation():
     args = ('solar-001-01', 'SOLAR', 1, True, 1000.0, 200)
     assert offered_kw(*args) == offered_kw(*args) < 0
+    calm = ('ev-001-01', 'EV_CHARGER', 1, True, 1000.0, 200)
+    assert offered_kw(*calm) < EV_MAX == offered_kw(*calm, protected=True)
     assert .1 <= sun(0) <= 1 and all(sun(t) >= .1 for t in range(0, 3600, 60))
 
 
@@ -536,6 +538,12 @@ def test_session_control_endpoints_over_http():
         assert code == 200 and set(body) == SESSION_FIELDS and body['name'] == 'Van 01'
         assert call('/sessions/ev-009-01')[0] == 404 and call('/sessions/')[0] == 404 and call('/nope')[0] == 404
         assert call('/status')[0] == 200
+        assert call('/disorder') == (200, {'active': False, 'until': None})
+        assert call('/disorder', {'seconds': 30}, token=None)[0] == 401
+        for bad in ({'seconds': 9}, {'seconds': 301}, {'seconds': 30.0}, {'seconds': True}, {}, {'seconds': 30, 'x': 1}):
+            assert call('/disorder', bad)[0] == 400, bad
+        code, body = call('/disorder', {'seconds': 30})
+        assert code == 200 and body['until'].endswith('Z') and call('/disorder')[1] == {'active': True, 'until': body['until']}
         code, body = call('/boost', {'device_id': 'ev-001-01', 'minutes': 15})
         assert code == 200 and body['protected_reason'] == 'BOOST'
         assert call('/boost', {'device_id': 'ev-001-02', 'minutes': 30})[0] == 200

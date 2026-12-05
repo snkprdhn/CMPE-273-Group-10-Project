@@ -83,11 +83,15 @@ def cluster():
                                    'http://127.0.0.1:8083/connectors/integration-kind/status'))
     states = [connector['connector']['state']] + [t['state'] for t in connector['tasks']]
     check('debezium connector and task', 'PASS' if set(states) == {'RUNNING'} else 'FAIL', ' '.join(states))
-    sql = ("select 'slot_lag_mb', coalesce(round(max(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn))/1048576),0) from pg_replication_slots "
-           "union all select 'wal_mb', round(sum(size)/1048576) from pg_ls_waldir()")
+    sql = ("select 'slot_lag_mb', coalesce(round(max(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn))/1048576),0)::text from pg_replication_slots "
+           "union all select 'wal_status', coalesce(string_agg(wal_status, ' '), 'none') from pg_replication_slots "
+           "union all select 'wal_mb', round(sum(size)/1048576)::text from pg_ls_waldir()")
     out = kubectl('exec', 'postgres-0', '--', 'sh', '-c', f'PGPASSWORD=$POSTGRES_PASSWORD psql -U $POSTGRES_USER -d postgres -At -F, -c "{sql}"')
     values = dict(line.split(',') for line in out.strip().splitlines())
     check('postgres replication slot lag', 'PASS' if float(values['slot_lag_mb']) < 100 else 'FAIL', values['slot_lag_mb'] + ' MB')
+    slots = values['wal_status'].split()
+    check('postgres replication slot wal_status', 'FAIL' if 'lost' in slots else 'WARN' if 'unreserved' in slots or slots == ['none'] else 'PASS',
+          values['wal_status'])
     check('postgres wal size', 'PASS' if float(values['wal_mb']) < 700 else 'WARN', values['wal_mb'] + ' MB')
     for claim, limit in (('data-0-grid-brokers-0', 75), ('data-postgres-0', 70), ('checkpoints', 70)):
         used = prom(f'100 * kubelet_volume_stats_used_bytes{{persistentvolumeclaim="{claim}"}} / kubelet_volume_stats_capacity_bytes{{persistentvolumeclaim="{claim}"}}')

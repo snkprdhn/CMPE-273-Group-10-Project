@@ -215,18 +215,20 @@ patches:
       # 2026-11-27: a 384m heap hit OutOfMemoryError (transactional producer state from Flink's
       # 2 s checkpoints plus ~3 h of segments). The JVM hung instead of exiting, so Kubernetes
       # never restarted it. Larger heap, and exit on OOM so the container restarts.
+      # 2026-12-04: 768m OOMed again on 7 days of expired transactional IDs; the root fix is the
+      # one-hour expiration in the base Kafka config, the heap has headroom to load the backlog.
       - op: replace
         path: /spec/resources/limits/memory
-        value: 1536Mi
+        value: 2Gi
       - op: replace
         path: /spec/resources/requests/memory
-        value: 1Gi
+        value: 1536Mi
       - op: replace
         path: /spec/jvmOptions/-Xms
-        value: 768m
+        value: 1280m
       - op: replace
         path: /spec/jvmOptions/-Xmx
-        value: 768m
+        value: 1280m
       - op: add
         path: /spec/jvmOptions/-XX
         value: {ExitOnOutOfMemoryError: "true"}

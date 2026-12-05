@@ -406,6 +406,23 @@ def test_compensation_restores_a_plan_held_for_review_and_retries_when_unanswere
     assert len(ids) == len(set(ids))
 
 
+def test_compensation_completes_a_held_plan_whose_restores_applied(control):
+    plan = replay(control, CASES[7])['actions'][0]
+    later = instant(plan['transition_time']) + timedelta(seconds=30)
+    assert control.compensate(later) == 1
+    newer = Control(control.dsn, control.registry, 2)
+    newer.reconcile(later + timedelta(seconds=1))                      # restart holds the restoring plan
+    assert newer.inspect()['actions'][0]['status'] == 'NEEDS_OPERATOR_REVIEW'
+    with newer.transaction() as db:                                    # late restore results confirm every device
+        for c in newer.commands(db, plan['id'], 'RESTORE'):
+            c['status'] = 'APPLIED'
+            newer.save_command(db, c)
+    assert newer.compensate(later + timedelta(seconds=2)) == 0
+    state = newer.inspect()
+    assert state['actions'][0]['status'] == 'COMPLETED'
+    assert state['outbox'][-1]['event']['payload']['status'] == 'COMPLETED'
+
+
 def test_action_ttl_prune_preserves_active_and_flushes_high_watermark(control):
     completed = replay(control, CASES[10])['actions'][0]
     assert completed['status'] == 'COMPLETED'

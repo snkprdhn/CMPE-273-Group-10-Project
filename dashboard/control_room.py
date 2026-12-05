@@ -573,21 +573,8 @@ def register(planner=None):
                 ui.button('Close audit', icon='close', on_click=audit.close).props('flat dense no-caps color=info')
             audit_body = ui.column().classes('w-full gap-2')
 
-        with ui.header().classes('items-center justify-between px-5 py-2'):
-            with ui.row().classes('items-center gap-3'):
-                ui.icon('electric_bolt', size='28px', color='primary')
-                ui.label('GridBalance').classes('text-xl font-bold')
-                ui.label('LIVE GRID CONTROL ROOM').classes('muted').style('font-size:12px;letter-spacing:.1em')
-            with ui.row().classes('items-center gap-4 no-wrap'):
-                connection = H('').classes('text-sm')
-                clock = ui.label('').classes('muted text-sm cr-clock')
-                persona_ui.live_nav()
-                ui.button(icon='qr_code_2', on_click=lambda: qr_dialog.open()).props('flat dense round color=info aria-label="Driver QR"').tooltip('QR code to the driver page')
-                ui.link('Grafana', grafana, new_tab=True)
-                ui.link('Operations console', '/operator')
-        with ui.dialog().props('transition-duration=0 aria-label="Driver page QR code"') as qr_dialog, ui.card().classes('cr-card items-center'):
-            persona_ui.qr_block(request, size=300)
-            ui.button('Close', on_click=qr_dialog.close).props('flat dense no-caps color=info')
+        live_status = persona_ui.header('Live grid control room', 'Live', request)
+        ui.query('.nicegui-content').style('padding-top:2px')      # the shared header is ~3 px taller; keep the closed loop above the fold
 
         with ui.column().classes('cr-wrap'):
             if planner is not None:
@@ -604,9 +591,12 @@ def register(planner=None):
                         if key == 'load':
                             kpis[key]['spark'] = ui.echart(charts.spark([], 1, '#94a3b8')).classes('w-full').style('height:16px')
 
-            with ui.tabs().props('dense align=left no-caps').classes('w-full') as tabs:
-                for name in (TAB_OPS, TAB_TX, TAB_DEV, TAB_PIPE):
-                    ui.tab(name)
+            with ui.row().classes('w-full items-center no-wrap gap-4'):
+                with ui.tabs().props('dense align=left no-caps').classes('grow') as tabs:
+                    for name in (TAB_OPS, TAB_TX, TAB_DEV, TAB_PIPE):
+                        ui.tab(name)
+                clock = ui.label('').classes('muted text-sm cr-clock')
+                ui.link('Operations console', '/operator')
             with ui.tab_panels(tabs, value=TAB_OPS, keep_alive=True).classes('w-full'):
                 with ui.tab_panel(TAB_OPS):
                     with ui.element('div').classes('cr-stage-grid'):
@@ -676,8 +666,6 @@ def register(planner=None):
                             dev_priority = ui.select(['All'], value='All', label='Priority', on_change=lambda: refresh()).props('dense dark outlined').classes('w-32')
                             dev_state = ui.select([STATE_ALL, 'Throttled', 'Spared', 'Normal'], value=STATE_ALL, label='State', on_change=lambda: refresh()).props('dense dark outlined').classes('w-40')
                             dev_query = ui.input(placeholder='Search device', on_change=lambda: refresh()).props('dense dark outlined clearable aria-label="Search devices"').classes('w-48')
-                            show_stale = ui.checkbox('Show stale', value=False, on_change=lambda: refresh()).props('dense dark').classes('text-xs muted')
-                            show_stale.set_visibility(False)
                         charger_table = ui.table(columns=CHARGER_COLUMNS, rows=[], row_key='id', pagination=10).props('dark flat dense').classes('w-full')
                         charger_table.add_slot('body-cell-state', '<q-td :props="props" :class="\'st-\' + props.value">{{ props.value }}</q-td>')
                         charger_note = H('').classes('muted').style('font-size:12px;margin-top:6px')
@@ -919,13 +907,9 @@ def register(planner=None):
         def refresh_devices():
             data.watch_devices()           # renewed on every tick: the charger list is only fetched while this view is open
             sc = data.scalars
-            active_c, legacy_stale = partition_chargers(data.chargers)
-            show_stale.set_visibility(bool(legacy_stale))
-            if legacy_stale:
-                show_stale.set_text(f'Show stale ({len(legacy_stale)})')
-            pool = data.chargers if show_stale.value or not legacy_stale else active_c
+            pool, _ = partition_chargers(data.chargers)     # orphaned legacy fixture chargers (ev-001) are hidden
             monitored = None if sc.get('devices') is None or sc.get('controllable') is None else sc['devices'] - sc['controllable']
-            inventory_note.set_content(f'{fmt(monitored)} monitor-only devices are aggregated per transformer; {fmt(len(active_c) if active_c else sc.get("controllable"))} controllable EV chargers are tracked individually below.')
+            inventory_note.set_content(f'{fmt(monitored)} monitor-only devices are aggregated per transformer; {fmt(len(pool) if pool else sc.get("controllable"))} controllable EV chargers are tracked individually below.')
             rows = inventory_rows(data.tx)
             if changed(state['signatures'], 'inventory', rows):
                 inventory_table.update_rows(rows, clear_selection=False)
@@ -952,14 +936,8 @@ def register(planner=None):
             age = data.age()
             fresh = age is not None and age < 15 and 'prometheus' not in data.errors
             api_down = 'api' in data.errors
-            if api_down:
-                status, color = 'ACTIONS API UNREACHABLE', '#fbbf24'
-            elif fresh:
-                status, color = 'LIVE', '#3ddc97'
-            else:
-                status, color = 'NO DATA', '#ff5d5d'
-            connection.set_content(f'<span class="dot" style="background:{color}"></span>'
-                                   f'{status} · {s["count"]} transformers · {fmt(sc.get("devices"))} devices')
+            status, mark = ('ACTIONS API UNREACHABLE', live_status.partial) if api_down else ('LIVE', live_status.ok) if fresh else ('NO DATA', live_status.down)
+            mark(f'{status} · {s["count"]} transformers · {fmt(sc.get("devices"))} devices')
             clock.set_text(pt_clock(now))
             hist, pipe = list(data.fleet_history), list(data.pipeline_history)
 

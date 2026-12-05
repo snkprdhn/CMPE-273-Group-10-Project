@@ -211,6 +211,14 @@ def tiles(kpis, aging, ambient_c, ambient_source, drivers, vans, plans, peaks=(N
     ]
 
 
+def throughput(scalars):
+    """One line from the control room's Prometheus scalars: fleet producer rate (Kafka telemetry input rate as fallback)
+    and the summed telemetry-topic offsets, i.e. every telemetry event written to Kafka and read by Flink."""
+    rate = next((v for v in (scalars.get('producer_rate'), scalars.get('kafka_in')) if number(v)), None)
+    total = scalars.get('telemetry_total')
+    return f'Throughput: {fmt(rate)} events/s · {fmt(total if number(total) else None)} telemetry events processed in total'
+
+
 def register(data, planner, sessions):
     @ui.page('/impact')
     async def impact():
@@ -223,6 +231,7 @@ def register(data, planner, sessions):
                 H('<h2 class="pa-title">What managed charging achieved</h2>')
                 retry = ui.label('').classes('im-retry').props('role=status')
             H('<div class="pa-lede">GridBalance keeps neighborhood transformers within safe limits while EVs are still ready on time.</div>')
+            rate_line = ui.label(throughput({})).classes('im-cap').props('id=impact-throughput')
             with ui.element('div').classes('im-grid'):
                 for key in KEYS:
                     with ui.element('div').classes('im-tile').props(f'id=impact-{key}'):
@@ -246,6 +255,7 @@ def register(data, planner, sessions):
             rows = tiles(data.kpis() if getattr(data, 'api_good_at', None) is not None else {}, aging, temp, source,
                          on_time_share(drivers.data) if drivers.ok else (None, 0), on_time_share(vans.data) if vans.ok else (None, 0),
                          plan_figures(state['plans']), (None, peak_kw(data)))
+            rate_line.set_text(throughput(getattr(data, 'scalars', None) or {}))
             retry.set_text(f'{", ".join(missing).capitalize()} not answering, retrying. Missing figures show –.' if missing else '')
             if not missing:
                 status.ok('All sources live')

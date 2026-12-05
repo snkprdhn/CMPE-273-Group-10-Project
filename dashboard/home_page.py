@@ -14,6 +14,7 @@ import time
 
 from nicegui import ui
 
+from dashboard.chaos import TARGETS, Chaos
 from dashboard.fleet_data import COUNTED, HELD_STATES, SETTLED, epoch, number
 from dashboard.persona_ui import H, fmt, header, styles
 from dashboard.planner_client import valid_plan_id
@@ -35,6 +36,10 @@ CONTROL_TRIES = 6
 OUTPUT_FRESH_MS = 30000
 REPORT_MAX = 6000
 COOLDOWN = 'wait a few seconds between controls'
+RECOVER_WAIT = 20             # seconds after a restart before "flowing" counts, so the poll saw the cluster after the failure
+ACTION_LAG_OK = 500           # Action control consumer-group lag (records) that counts as caught up
+DISORDER_SECONDS = 60
+DRILLS = {'broker': 'Kafka broker', 'action': 'Action service'}
 
 SCENARIOS = {
     'heat_wave': dict(
@@ -77,6 +82,20 @@ SCENARIOS = {
              'so the results do not change.',
         watch=(('/live', 'Live: Pipeline health tab, correctness table'),),
         steps=('Out-of-order sent', 'Late readings absorbed', 'Duplicates sent', 'Duplicates dropped', 'Results unchanged')),
+    'failover': dict(
+        title='Failure and recovery', persona='Engineering', span=1, timeout=240,
+        problem='Servers crash and get restarted: a Kafka broker dies, or the Action service is redeployed mid-incident.',
+        does='Kafka keeps three replicas of every partition and Action resumes from its committed offsets and its database, '
+             'so telemetry keeps flowing, Flink output stays fresh and Action catches up without sending a command twice.',
+        watch=(('/live', 'Live: Pipeline health tab'),),
+        steps=('Restart sent', 'Telemetry flowing', 'Flink output fresh', 'Action caught up')),
+    'disorder': dict(
+        title='Out-of-order data', persona='Engineering', span=1, timeout=DISORDER_SECONDS + 90,
+        problem='On a congested meter network, readings arrive late and in shuffled order.',
+        does='For 60 s the fleet holds readings back and releases them shuffled. Flink windows by event time with a watermark, '
+             'so each 5-second transformer total comes out as if the readings had arrived in order.',
+        watch=(('/live', 'Live: transformer load and Pipeline health'),),
+        steps=('Late, shuffled readings on', 'Late readings absorbed', 'Totals consistent', 'Back in order')),
     'report': dict(
         title='Agent shift handover', persona='Planner agent', span=2, timeout=40,
         problem='The evening operator needs a quick summary of what the agent saw and did on the last shift.',
@@ -338,6 +357,23 @@ def track(kind, ctx, obs):
     elif kind == 'messy':
         s = obs.get('scalars') or {}
         up['now'] = {k: number(s.get(k)) for k in ('accepted_late', 'corrections', 'duplicates', 'dlq', 'output_age_ms')}
+    elif kind == 'failover':
+        s = obs.get('scalars') or {}
+        n = up['now'] = {k: number(s.get(k)) for k in ('kafka_in', 'output_age_ms', 'duplicates', 'commands')}
+        lags = [number(v) for k, v in (obs.get('lag') or {}).items() if 'action' in str(k)]
+        lags = [v for v in lags if v is not None]
+        up['action_lag'] = sum(lags) if lags else None
+        if ctx.get('chaos_at'):
+            up['elapsed'] = (obs.get('now') or 0) - ctx['chaos_at']
+            if n['kafka_in'] == 0 or (n['output_age_ms'] or 0) >= OUTPUT_FRESH_MS or (up['action_lag'] or 0) >= ACTION_LAG_OK:
+                up['dip'] = True
+    elif kind == 'disorder':
+        s = obs.get('scalars') or {}
+        up['now'] = {k: number(s.get(k)) for k in ('accepted_late', 'corrections', 'dlq', 'output_age_ms')}
+        up['net'] = hero_sum(obs, 'net')
+        d = obs.get('disorder')
+        if isinstance(d, dict) and 'active' in d:
+            up['disorder_active'] = bool(d['active'])
     return up
 
 
@@ -350,6 +386,16 @@ def _messy_clean(c):
     dlq_ok = not rose(now.get('dlq'), base.get('dlq'))
     age = now.get('output_age_ms')
     return dlq_ok and age is not None and age < OUTPUT_FRESH_MS
+
+
+def _late_seen(c):
+    now, base = c.get('now') or {}, c.get('base') or {}
+    return rose(now.get('accepted_late'), base.get('accepted_late')) or rose(now.get('corrections'), base.get('corrections'))
+
+
+def _delta(ctx, k):
+    a, b = number((ctx.get('now') or {}).get(k)), number((ctx.get('base') or {}).get(k))
+    return '–' if a is None else f'+{fmt(max(0.0, a - (b or 0)))}'
 
 
 CHECKS = {
@@ -394,6 +440,18 @@ CHECKS = {
         lambda c, o: bool(c.get('dup_at')),
         lambda c, o: rose((c.get('now') or {}).get('duplicates'), (c.get('base') or {}).get('duplicates')),
         lambda c, o: _messy_clean(c),
+    ),
+    'failover': (
+        lambda c, o: bool(c.get('chaos_at')),
+        lambda c, o: (c.get('elapsed') or 0) >= RECOVER_WAIT and ((c.get('now') or {}).get('kafka_in') or 0) > 0,
+        lambda c, o: (c.get('now') or {}).get('output_age_ms') is not None and c['now']['output_age_ms'] < OUTPUT_FRESH_MS,
+        lambda c, o: c.get('action_lag') is not None and c['action_lag'] < ACTION_LAG_OK,
+    ),
+    'disorder': (
+        lambda c, o: bool(c.get('disorder_at')),
+        lambda c, o: _late_seen(c),
+        lambda c, o: _messy_clean(c),
+        lambda c, o: c.get('disorder_active') is False,
     ),
     'report': (
         lambda c, o: bool(c.get('asked')),
@@ -466,12 +524,18 @@ def facts_text(kind, ctx):
         return (f'Solar {fmt(ctx.get("solar_base"))} → {fmt(ctx.get("solar"))} kW · net load {fmt(ctx.get("net_base"))} → '
                 f'{fmt(ctx.get("net"))} kW on tx-001 to tx-005')
     if kind == 'messy' and ctx.get('ooo_at'):
-        now, base = ctx.get('now') or {}, ctx.get('base') or {}
-
-        def delta(k):
-            a, b = number(now.get(k)), number(base.get(k))
-            return '–' if a is None else f'+{fmt(max(0.0, a - (b or 0)))}'
-        return f'Late accepted {delta("accepted_late")} · corrections {delta("corrections")} · duplicates dropped {delta("duplicates")} · DLQ {delta("dlq")}'
+        d = lambda k: _delta(ctx, k)  # noqa: E731
+        return f'Late accepted {d("accepted_late")} · corrections {d("corrections")} · duplicates dropped {d("duplicates")} · DLQ {d("dlq")}'
+    if kind == 'failover' and ctx.get('chaos_at'):
+        n, age = ctx.get('now') or {}, number((ctx.get('now') or {}).get('output_age_ms'))
+        return (f'{DRILLS.get(ctx.get("target"), "?")} restarted, {"outage seen" if ctx.get("dip") else "no outage seen yet"} · '
+                f'Kafka in {fmt(n.get("kafka_in"))}/s · Flink output {fmt(age / 1000 if age is not None else None, 1)} s old · '
+                f'Action lag {fmt(ctx.get("action_lag"))} · commands applied (10 min) {fmt(n.get("commands"))} · '
+                f'duplicates dropped (5 min) {fmt(n.get("duplicates"))}')
+    if kind == 'disorder' and ctx.get('disorder_at'):
+        d = lambda k: _delta(ctx, k)  # noqa: E731
+        return (f'Late accepted {d("accepted_late")} · corrections {d("corrections")} · DLQ {d("dlq")} · '
+                f'5-s window net load, tx-001 to tx-005: {fmt(ctx.get("net_base"))} → {fmt(ctx.get("net"))} kW')
     return ''
 
 
@@ -552,8 +616,9 @@ def tile_html(t):
 class Runner:
     """One use case at a time for the whole site. Every input is validated here, not in the browser."""
 
-    def __init__(self, planner, sessions, data, clock=time.time, tick=TICK):
+    def __init__(self, planner, sessions, data, clock=time.time, tick=TICK, chaos=None):
         self.planner, self.sessions, self.data, self.clock, self.tick = planner, sessions, data, clock, tick
+        self.chaos = chaos if chaos is not None else Chaos()
         self.current = None
         self.last = {}
         self.version = 0
@@ -562,7 +627,7 @@ class Runner:
     def run_for(self, kind):
         return self.current if self.current and self.current['kind'] == kind else self.last.get(kind)
 
-    def claim(self, kind, who):
+    def claim(self, kind, who, target=None):
         """Take the global lock for `kind`. No await between the check and the set, so two clicks cannot both win."""
         if kind not in SCENARIOS:
             return None, 'unknown use case'
@@ -570,8 +635,10 @@ class Runner:
             return None, 'unknown visitor'
         if self.current is not None:
             return None, f'"{SCENARIOS[self.current["kind"]]["title"]}" is running, try again when it finishes'
+        if kind == 'failover' and (target not in TARGETS or self.chaos.blocked()):
+            return None, self.chaos.blocked() or 'unknown drill'
         run = dict(kind=kind, by=who, started=self.clock(), ended=None, outcome='running', error='', note='',
-                   ctx={'reached': 0, 'blocked': None})
+                   ctx={'reached': 0, 'blocked': None, **({'target': target} if kind == 'failover' else {})})
         self.current = run
         self.version += 1
         return run, ''
@@ -585,9 +652,9 @@ class Runner:
             self.current = None
         self.version += 1
 
-    def start(self, kind, who):
+    def start(self, kind, who, target=None):
         """Claim and drive in the background. Returns an error text or ''."""
-        run, error = self.claim(kind, who)
+        run, error = self.claim(kind, who, target)
         if run is None:
             return error
         task = asyncio.get_running_loop().create_task(self.drive(run), name=f'home-{kind}')
@@ -666,6 +733,19 @@ class Runner:
             if not ok:
                 return fail(error)
             self.update(run, dict(ooo_at=self.clock()))
+        elif kind == 'failover':
+            error = await self.chaos.restart(run['ctx']['target'])
+            if error:
+                return fail(error)
+            self.update(run, dict(chaos_at=self.clock()))
+        elif kind == 'disorder':
+            s = self.data.scalars or {}
+            self.update(run, dict(base={k: number(s.get(k)) for k in ('accepted_late', 'corrections', 'dlq')},
+                                  net_base=hero_sum(dict(tx=dict(self.data.tx or {})), 'net')))
+            reply = await self.sessions.disorder(DISORDER_SECONDS)
+            if not reply.ok:
+                return fail(reply.error or 'fleet unavailable')
+            self.update(run, dict(disorder_at=self.clock(), disorder_active=True, until=reply.data['until']))
         elif kind == 'report':
             ask = getattr(self.planner, 'report', None)
             if not callable(ask):
@@ -684,7 +764,14 @@ class Runner:
     async def observe(self, run):
         kind, ctx, data = run['kind'], run['ctx'], self.data
         obs = dict(actions=list(data.actions or []), status=dict(data.fleet_status or {}), tx=dict(data.tx or {}),
-                   scalars=dict(data.scalars or {}))
+                   scalars=dict(data.scalars or {}), lag=dict(getattr(data, 'lag', None) or {}), now=self.clock())
+        fake = self.chaos.signals(obs['now']) if kind == 'failover' else None
+        if fake:
+            obs['scalars'].update(fake['scalars'])
+            obs['lag'].update(fake['lag'])
+        if kind == 'disorder':
+            reply = await self.sessions.disorder_status()
+            obs['disorder'] = reply.data if reply.ok else None
         if kind == 'heat_wave':
             obs['state'] = await self.planner.state()
         elif kind == 'depot':
@@ -751,10 +838,14 @@ class Runner:
 
 # ---- page --------------------------------------------------------------------------------------------------------
 
-def register(planner, sessions, fleet_data):
+def register(planner, sessions, fleet_data, chaos=None):
     """Add /home. `planner`: PlannerClient or FakePlanner; `sessions`: SessionsClient or FakeSessions;
-    `fleet_data`: the FleetData poller returned by control_room.register(). Returns the Runner."""
-    runner = Runner(planner, sessions, fleet_data)
+    `fleet_data`: the FleetData poller returned by control_room.register(); `chaos`: Chaos, or FakeChaos when
+    `sessions` is the fixture fake. Returns the Runner."""
+    if chaos is None:
+        from dashboard.fakes import FakeChaos, FakeSessions
+        chaos = FakeChaos() if isinstance(sessions, FakeSessions) else Chaos()
+    runner = Runner(planner, sessions, fleet_data, chaos=chaos)
 
     @ui.page('/home', title='GridBalance')
     async def home(client):
@@ -806,14 +897,18 @@ def register(planner, sessions, fleet_data):
                             if report is not None:
                                 report.set_visibility(False)
                             with ui.element('div').classes('hm-bar'):
-                                run_btn = ui.button('Run', icon='play_arrow', on_click=lambda k=kind: run(k)) \
-                                    .props(f'no-caps unelevated color=info text-color=grey-10 aria-label="Run {spec["title"]}"')
+                                first = 'Restart Kafka broker' if kind == 'failover' else 'Run'
+                                run_btn = ui.button(first, icon='play_arrow', on_click=lambda k=kind: run(k, 'broker' if k == 'failover' else None)) \
+                                    .props(f'no-caps unelevated color=info text-color=grey-10 aria-label="{first if kind == "failover" else "Run " + spec["title"]}"')
                                 extra = None
-                                if kind == 'heat_wave':
+                                if kind == 'failover':
+                                    extra = ui.button('Restart Action service', icon='restart_alt', on_click=lambda: run('failover', 'action')) \
+                                        .props('no-caps unelevated color=info text-color=grey-10')
+                                elif kind == 'heat_wave':
                                     extra = ui.button('Approve', icon='check', on_click=lambda: approve()).props('no-caps unelevated color=warning text-color=grey-10')
                                 elif kind == 'driver':
                                     extra = ui.button('Boost this car 15 min', icon='bolt', on_click=lambda: boost()).props('no-caps outline color=info')
-                                if extra is not None:
+                                if extra is not None and kind != 'failover':
                                     extra.set_visibility(False)
                                 line = ui.label('Not run yet.').classes('hm-status').props('role=status aria-live=polite')
                         cards[kind] = dict(box=box, watch=watch, tracker=tracker, facts=facts, report=report, run=run_btn, extra=extra, line=line)
@@ -825,8 +920,8 @@ def register(planner, sessions, fleet_data):
                 H('<div class="hm-lead" style="margin-top:0">The language model only explains and answers questions. Control decisions stay '
                   'deterministic and go through Action\'s validated, fenced path. Weather data by Open-Meteo.com (CC BY 4.0).</div>')
 
-        async def run(kind):
-            error = runner.start(kind, me)
+        async def run(kind, target=None):
+            error = runner.start(kind, me, target)
             if error:
                 ui.notify(error, type='warning', position='bottom-right')
             refresh(force=True)
@@ -866,8 +961,13 @@ def register(planner, sessions, fleet_data):
                 line, cls = status_line(kind, r, me, now)
                 if busy and not mine_running:
                     line = f'Waiting: "{SCENARIOS[current["kind"]]["title"]}" is running. ' + ('' if not r else line)
+                drill_off = runner.chaos.blocked() if kind == 'failover' else ''
+                if drill_off and not busy:
+                    line = f'{line} Restarts unavailable: {drill_off}.'
                 put(f'{kind}-line', c['line'], (line, cls), lambda e, v: (e.set_text(v[0]), e.classes(remove='err ok run'), e.classes(v[1])))
-                put(f'{kind}-run', c['run'], not busy, lambda e, v: e.set_enabled(v))
+                put(f'{kind}-run', c['run'], not busy and not drill_off, lambda e, v: e.set_enabled(v))
+                if kind == 'failover':
+                    put('drill', c['extra'], not busy and not drill_off, lambda e, v: e.set_enabled(v))
                 put(f'{kind}-box', c['box'], mine_running, lambda e, v: e.classes(add='running') if v else e.classes(remove='running'))
                 if kind == 'heat_wave':
                     ctx = r['ctx'] if r else {}

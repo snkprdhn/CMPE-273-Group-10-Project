@@ -5,6 +5,7 @@ managed transformer (with the weather in the sixth slot), a short watch list, an
 holds the agent controls, the shift handover report, the Ask box and the San Jose map. LLM text is always rendered as
 plain text; control decisions stay with the planner rules and Action.
 """
+from datetime import datetime, timezone
 from html import escape
 import math
 
@@ -84,15 +85,21 @@ def _ms(value):
 
 # ---- weather ---------------------------------------------------------------------------------------------------
 
-def weather_html(weather):
+def upcoming(hourly, now=None):
+    """Hourly rows from the current hour on; rows without a readable time are kept."""
+    hour = (now or datetime.now(timezone.utc)).replace(minute=0, second=0, microsecond=0)
+    return [row for row in hourly or [] if not isinstance(row, dict) or (persona_ui.parse(row.get('time')) or hour) >= hour]
+
+
+def weather_html(weather, now=None):
     """Six hourly rows: local hour, temperature and the share of its rating a transformer can safely carry."""
     cells = []
-    for row in (weather.get('hourly') or [])[:6]:
+    for row in upcoming(weather.get('hourly'), now)[:6]:
         f = row.get('rating_factor')
         hot = number(f) and f < 0.98
         carry = f'carry {f * 100:.0f} %' if number(f) else 'carry –'
         cells.append(f'<div><span>{escape(persona_ui.clock_text(row.get("time")))}</span><b class="{"hot" if hot else ""}">{fmt(row.get("temp_c"), 1)} °C</b>'
-                     f'<span>cloud {fmt(row.get("cloud_pct"))} % · <span style="color:{AMBER if hot else NEUTRAL}">{carry}</span></span></div>')
+                     f'<span>cloud {fmt(row.get("cloud_pct"))} % · <span style="color:{AMBER if hot else NEUTRAL};white-space:nowrap">{carry}</span></span></div>')
     return f'<div class="pa-wx">{"".join(cells)}</div>' if cells else '<div class="muted text-sm">No forecast yet.</div>'
 
 
@@ -102,7 +109,7 @@ def source_badge(weather):
 
 
 def weather_now_html(weather):
-    hourly = weather.get('hourly') or []
+    hourly = upcoming(weather.get('hourly'))
     first = hourly[0] if hourly and isinstance(hourly[0], dict) else {}
     return (f'<div class="pa-wbig"><b>{fmt(first.get("temp_c"), 1)} °C</b>'
             f'<span style="color:{AMBER if number(first.get("rating_factor")) and first["rating_factor"] < 0.98 else NEUTRAL}">'
@@ -176,11 +183,11 @@ def chart_option(tx, plans=(), now_ms=None):
                'markLine': {'symbol': 'none', 'silent': True, 'data': marks}}]
     for step in steps:
         label = f'{"proposed " if step["dashed"] else "limit "}{pct(step["limit"])}'
-        points = [list(p) for p in step['points']]
-        points[-1] = {'value': points[-1], 'label': {'show': True, 'position': 'top', 'align': 'right', 'formatter': label,
-                                                      'color': AMBER, 'fontSize': 11, 'fontWeight': 'bold'}}
+        # endLabel (not a point label, which needs a symbol), below the line so it never meets the 'now' label at the top
+        end_label = {'show': True, 'formatter': label, 'color': AMBER, 'fontSize': 11, 'fontWeight': 'bold',
+                     'align': 'right', 'verticalAlign': 'top', 'offset': [-4, 4]}
         series.append({'name': 'Proposed limit' if step['dashed'] else 'Agent limit', 'type': 'line', 'showSymbol': False,
-                       'data': points, 'z': 3, 'itemStyle': {'color': AMBER},
+                       'data': [list(p) for p in step['points']], 'endLabel': end_label, 'z': 3, 'itemStyle': {'color': AMBER},
                        'lineStyle': {'color': AMBER, 'width': 2, 'type': 'dashed' if step['dashed'] else 'solid'}})
     name = tx.get('transformer_id', '')
     x_axis = {'type': 'time', 'axisLabel': {'color': NEUTRAL, 'hideOverlap': True, 'fontSize': 10, ':formatter': PT_TIME_JS},
@@ -190,7 +197,7 @@ def chart_option(tx, plans=(), now_ms=None):
     return {
         'animation': False, 'backgroundColor': 'transparent', 'useUTC': True,
         'aria': {'enabled': True, 'label': {'description': f'{name} load over the last 60 minutes against nameplate 95 % and the agent limit'}},
-        'grid': {'left': 36, 'right': 10, 'top': 10, 'bottom': 20},
+        'grid': {'left': 40, 'right': 16, 'top': 22, 'bottom': 22},      # room for the 'now' and limit labels
         'tooltip': {'trigger': 'axis', 'backgroundColor': '#09090b', 'borderColor': '#3f3f46', 'textStyle': {'color': '#e4e4e7'},
                     ':formatter': PT_TOOLTIP_JS},
         'xAxis': x_axis,

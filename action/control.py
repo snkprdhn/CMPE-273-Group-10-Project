@@ -494,6 +494,10 @@ class Control:
             for (a,) in rows:
                 attempts = a.get('compensations', 0)
                 restores = self.commands(db, a['id'], 'RESTORE')
+                if restores and all(c['status'] == 'APPLIED' for c in restores):
+                    # Restores confirmed late (e.g. after a leadership change held the plan): nothing left to undo.
+                    self.transition(db, a, 'COMPLETED', now, 'all restores confirmed')
+                    continue
                 if not a['allocations'] or attempts >= 3 or any(c['status'] in ('PENDING', 'APPLIED') for c in restores):
                     continue
                 if (now - instant(a['transition_time'])).total_seconds() < hold_seconds:

@@ -189,6 +189,7 @@ def main():
             'value.format'='raw', 'value.fields-include'='EXCEPT_KEY',
             'sink.delivery-guarantee'='exactly-once',
             'sink.transactional-id-prefix'='agg-{args.run}-{i}-',
+            'sink.transaction-naming-strategy'='POOLING',
             'properties.transaction.timeout.ms'='300000'
         )""")
         inserts.add_insert_sql(f"INSERT INTO sink_{i} SELECT kafka_key, body, trace_headers FROM results WHERE topic='{topic}'")

@@ -5,6 +5,7 @@ launcher: `python -m tests.dashboard.test_home --serve PORT`), so it does not de
 Set HOME_SCREENSHOTS=<dir> to also save 1440x900 and 1920x1080 screenshots of /home idle and with the heat wave running.
 """
 import asyncio
+import concurrent.futures
 from datetime import datetime, timezone
 import os
 from pathlib import Path
@@ -65,7 +66,9 @@ class StubData:
 
 
 def run(coro):
-    return asyncio.run(coro)
+    # Playwright's sync fixtures leave a running loop in this thread when browser tests run first.
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        return pool.submit(asyncio.run, coro).result()
 
 
 # ---- pure tracker ---------------------------------------------------------------------------------------------
@@ -340,6 +343,91 @@ def test_messy_calls_are_spaced_and_validated():
     run(go())
 
 
+def test_chaos_is_gated_rate_limited_and_scoped():
+    from dashboard.chaos import Chaos, plan
+    clock, sent = Clock(), []
+    off = Chaos(enabled=False, clock=clock, sender=lambda *a: sent.append(a))
+    assert 'turned off' in run(off.restart('broker')) and not sent
+    assert 'grid-brokers' in Chaos(enabled=True, broker='postgres-0', clock=clock).blocked()
+    chaos = Chaos(enabled=True, broker='grid-brokers-1', clock=clock, sender=lambda *a: sent.append(a))
+    assert run(chaos.restart('postgres')) == 'unknown drill'
+    assert run(chaos.restart('broker')) == ''
+    assert sent == [('DELETE', '/api/v1/namespaces/platform/pods/grid-brokers-1', None, 'application/json')]
+    clock.t += 299
+    assert 'next in about 1 min' in run(chaos.restart('action')) and len(sent) == 1
+    clock.t += 1
+    assert run(chaos.restart('action')) == ''
+    method, path, body, _ = sent[1]
+    assert (method, path) == ('PATCH', '/apis/apps/v1/namespaces/platform/deployments/action')
+    assert body['spec']['template']['metadata']['annotations']['kubectl.kubernetes.io/restartedAt'] == iso(clock.t)
+    with pytest.raises(ValueError):
+        plan('nodes', 'grid-brokers-0', 0)
+
+    def boom(*a):
+        raise OSError('https://10.0.0.1 token=secret')
+    clock.t += 300
+    assert Chaos(enabled=True, clock=clock, sender=boom).blocked() == ''
+    assert run(Chaos(enabled=True, clock=clock, sender=boom).restart('broker')) == 'the Kubernetes API is not reachable'
+
+
+def test_failover_tracks_outage_then_recovery_with_fake_chaos():
+    from dashboard.fakes import FakeChaos
+    clock = Clock()
+    data = StubData(clock)
+    off = hp.Runner(FakePlanner(clock), FakeSessions(clock), data, clock=clock)
+    assert off.claim('failover', ME, 'broker')[0] is None
+    runner = hp.Runner(FakePlanner(clock), FakeSessions(clock), data, clock=clock, chaos=FakeChaos(clock))
+    assert runner.claim('failover', ME, 'nodes') == (None, 'unknown drill')
+
+    async def go():
+        run_, _ = runner.claim('failover', ME, 'broker')
+        assert await runner.kickoff(run_)
+        await runner.step(run_)
+        assert run_['ctx']['reached'] == 1 and run_['ctx']['dip']
+        assert 'Kafka broker restarted, outage seen' in hp.facts_text('failover', run_['ctx'])
+        clock.t += hp.RECOVER_WAIT
+        await runner.step(run_)
+        assert run_['outcome'] == 'done' and run_['ctx']['reached'] == 4
+        assert 'next in about' in runner.claim('failover', ME, 'action')[1]
+    run(go())
+
+
+def test_disorder_end_to_end_with_fakes():
+    clock = Clock()
+    data = StubData(clock)
+    data.scalars = dict(accepted_late=2.0, corrections=0.0, dlq=0.0, output_age_ms=1000.0)
+    runner = hp.Runner(FakePlanner(clock), FakeSessions(clock), data, clock=clock)
+
+    async def go():
+        run_, _ = runner.claim('disorder', ME)
+        assert await runner.kickoff(run_)
+        assert run_['ctx']['until'] == iso(clock.t + 60)
+        await runner.step(run_)
+        assert run_['ctx']['reached'] == 1
+        data.scalars = dict(data.scalars, accepted_late=40.0)
+        clock.t += 3
+        await runner.step(run_)
+        assert run_['ctx']['reached'] == 3 and 'Late accepted +38' in hp.facts_text('disorder', run_['ctx'])
+        clock.t += 60
+        await runner.step(run_)
+        assert run_['outcome'] == 'done'
+    run(go())
+
+
+def test_sessions_client_disorder_calls():
+    from dashboard.sessions_client import SessionsClient
+    seen = []
+
+    def handler(request):
+        seen.append((request.method, request.url.path, request.headers.get('authorization'), request.content))
+        return httpx.Response(200, json={'until': '2027-01-01T00:01:00Z'} if request.method == 'POST' else {'active': False, 'until': None})
+    client = SessionsClient('http://fleet:8003', 'tok', transport=httpx.MockTransport(handler))
+    assert run(client.disorder(60)).data == {'until': '2027-01-01T00:01:00Z'}
+    assert run(client.disorder_status()).data == {'active': False, 'until': None}
+    assert run(client.disorder(True)).status == 422 and len(seen) == 2
+    assert seen[0] == ('POST', '/disorder', 'Bearer tok', b'{"seconds":60}') and seen[1][:2] == ('GET', '/disorder')
+
+
 def test_cooldown_is_retried_then_other_errors_stop():
     clock = Clock()
     data = StubData(clock)
@@ -447,6 +535,9 @@ def test_drive_releases_the_lock_when_a_poll_crashes():
 
 
 def test_kpi_tiles_with_data_and_escaping():
+    from dashboard.impact_page import throughput
+    assert throughput(dict(kafka_in=1234.4, telemetry_total=5e6)) == 'Throughput: 1,234 events/s · 5,000,000 telemetry events processed in total'
+    assert throughput({}) == 'Throughput: – events/s · – telemetry events processed in total'
     tiles = hp.kpi_tiles(dict(count=25, counts=dict(critical=1, warning=2), coverage=99.5), dict(devices=1000, producer_rate=201.4, controllable=70),
                          [dict(status='REDUCTION_CONFIRMED', acknowledged_device_count=10), dict(status='COMPLETED', acknowledged_device_count=9)],
                          44.0, True, dict(available=True, plans=[dict(status='ACTIVE'), dict(status='PROPOSED')]))
@@ -544,7 +635,7 @@ def test_home_smoke_and_heat_wave_run(page, home_ui):
     expect(page.locator('#home-kpi-plans')).to_contain_text('0')
     for href in ('/live', '/agent', '/fleet', '/driver', '/impact'):
         expect(page.locator(f'a.hm-persona[href="{href}"]')).to_have_count(1)
-    expect(page.locator('.hm-case')).to_have_count(7)
+    expect(page.locator('.hm-case')).to_have_count(9)
     expect(page.locator('.hm-arch')).to_contain_text('Fenced gateway')
     assert page.evaluate('document.documentElement.scrollWidth') <= 1440
     html = page.content()

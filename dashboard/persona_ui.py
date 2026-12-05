@@ -75,10 +75,6 @@ CSS = '''
 .pa-qr img { display:block; }
 .pa-answer { white-space:pre-wrap; background:#09090b; border:1px solid #27272a; border-radius:8px; padding:10px 12px; font-size:14px; width:100%; line-height:1.5; box-sizing:border-box; }
 .cr .pa-map.nicegui-leaflet { height:300px; border-radius:8px; }
-.pa-nav a { font-size:14px; } .pa-nav a.on { color:#fafafa; font-weight:700; text-decoration:none; border-bottom:2px solid #38bdf8; }
-.cr .q-header .pa-nav { gap:12px; } .cr .q-header .pa-nav a { white-space:nowrap; }
-.cr .pa-nav-menu { display:none; }
-@media(max-width:1679px) { .cr .pa-nav-wide { display:none; } .cr .pa-nav-menu { display:inline-flex; } }
 @media(max-width:1400px) { .cr .cr-clock { display:none; } }
 .pa-ex { font-size:13px; color:#a1a1aa; line-height:1.45; }
 .cr .q-header.pa-head { background:#18181b; border-bottom:1px solid #27272a; min-height:52px; }
@@ -122,25 +118,6 @@ def styles():
 
 
 # ---- header and navigation -------------------------------------------------------------------------------------
-
-def nav_links(active=None):
-    """The original inline links. /live still uses them through live_nav()."""
-    with ui.row().classes('items-center gap-4 pa-nav no-wrap'):
-        for label, path in NAV:
-            link = ui.link(label, path)
-            if label == active:
-                link.classes('on').props('aria-current=page')
-
-
-def live_nav():
-    """/live header navigation: inline links on wide screens, a Pages menu where the header has no room (CSS switches)."""
-    with ui.element('div').classes('pa-nav-wide'):
-        nav_links('Live')
-    with ui.button('Pages', icon='apps').props('flat dense no-caps color=info').classes('pa-nav-menu'):
-        with ui.menu():
-            for label, path in NAV[1:]:
-                ui.menu_item(label, on_click=lambda p=path: ui.navigate.to(p))
-
 
 def nav(active: str):
     """Tab-style page navigation (Home · Live · Agent · Fleet · Driver · Impact); `active` is a tab label."""

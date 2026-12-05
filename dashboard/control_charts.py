@@ -233,7 +233,7 @@ def limit_lines(capacity, start, end, plan=None):
     until = plan.get('valid_until')
     stop = max(end, at + 60) if until is None else max(min(max(end, at + 60), until), end)
     if at < stop:
-        lines.append(segment((at, limit), (stop, limit), blue, agent, 'insideEndTop'))
+        lines.append(segment((at, limit), (stop, limit), blue, agent, 'insideEndBottom'))     # below the line: action marker labels sit at the top
     return lines
 
 

@@ -134,6 +134,12 @@ rebuild the `aggregation` layer, set `FLEET_TRANSFORMERS`, `FLEET_DEVICES`, `FLE
 `GRID_TRANSFORMERS` (`telemetry-runtime` and the Flink pod environment) and publish context for new managed transformers with `tools.fleet_context`.
 Flink handled about 1,100 records/s on its node, so keep devices x (1 / 5 s) under about 700 events/s.
 
+Kafka transactional state: each Flink exactly-once sink takes a new transactional ID per checkpoint (`agg-fleet-v1-<sink>--<subtask>-<checkpoint>`,
+3 sinks x 2 subtasks every 2 s). With the 7-day default, about 2 M IDs filled the 768m broker heap on 2026-12-04 and Flink failed on
+`InitProducerId` timeouts. The base Kafka config now expires transactional and producer IDs after one hour (cleanup every 10 minutes); the AKS
+broker runs a 1280m heap with a 2 GiB limit. Apply with `tools.aks_demo apply Kafka/grid KafkaNodePool/brokers` (rolls the broker), then
+restart Flink with suspend and resume as below. Avoid `kafka-*.sh` execs into the broker: each starts a JVM inside the broker's memory limit.
+
 Keep the previous digest (`.tools/aks-demo/ui-previous-image.txt` and the other `*-previous-image` notes) and roll back with `kubectl set image`.
 Do not restart Action, PostgreSQL or Kafka during the demonstration: the closed loop recovers by itself, but a held plan takes about a minute to retry.
 A Flink spec change restarts the job statelessly; open windows are re-emitted and Action keeps the first copy.

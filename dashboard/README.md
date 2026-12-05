@@ -20,7 +20,7 @@ Four pages share the dark `/live` look (see [product direction](../docs/design/P
 | `/agent` | grid operator | Open-Meteo weather strip (credited), Auto and heat-wave toggles, forecast vs. limit per managed transformer, plan cards with Approve/Reject/Release, risk for all 25, Ask GridBalance (plain-text answers), San Jose map (OpenStreetMap, synthetic locations from `geo.py`), driver QR |
 | `/fleet` | fleet manager | SJ Logistics depot on `tx-004`: power, protected/throttled/ready vans, % on time, the 14 vans by departure |
 | `/driver?device=ev-00X-NN` | driver (phone first) | charge ring, ready-by and on-time, rate, why it was slowed, Boost 15/30/60 min, change ready-by and target. Without `?device=` a random driver car is picked |
-| `/impact` | everyone | peak avoided, energy shifted, illustrative $, transformer aging hours saved (IEEE C57.91), % ready on time, plans executed and held |
+| `/impact` | everyone | peak avoided, energy shifted, illustrative $, transformer aging hours saved (IEEE C57.91), % ready on time, plans executed and held, and a throughput line (fleet events/s and telemetry events processed, from Prometheus) |
 
 `/live` gains header links (a **Pages** menu below 1680 px width), a proposal banner with Approve/Reject while the planner
 has `PROPOSED` plans, and a **Driver QR** button. `static/driver-qr.svg` is a committed QR code for
@@ -33,6 +33,13 @@ Settings (non-secret unless noted; tokens stay on the UI server and never reach 
 - `PLANNER_URL` (default `http://planner:8090`) and `PLANNER_TOKEN` (secret): planner agent API, 3 s timeout. When it
   does not answer, the pages show "Agent unavailable" and keep rendering.
 - `FLEET_CONTROL_URL` and `FLEET_CONTROL_TOKEN` (secret, shared with `/live`): fleet sessions, Boost and ready-by.
+- `FLEET_CONTROL_URL`/`FLEET_CONTROL_TOKEN` also start the `/home` **Out-of-order data** use case (`POST /disorder`
+  `{"seconds": 60}`, polled with `GET /disorder`).
+- `CHAOS_ENABLED=1` turns on the `/home` **Failure and recovery** drills (`chaos.py`): delete the Kafka broker pod named
+  by `CHAOS_BROKER_POD` (default `grid-brokers-0`) or rollout-restart the `action` Deployment through the in-cluster
+  Kubernetes API, at most once per 5 minutes per UI process. Needs the `ui-chaos` service account from
+  `infra/aks/chaos.yaml`; otherwise the buttons stay disabled with the reason. Fixture mode uses `FakeChaos`, which
+  simulates a 15 s outage.
 - `DRIVER_PUBLIC_URL`: the driver link shown next to the QR code (default: this server's origin + `/driver`).
 
 Fixture mode (`make dashboard-demo`) uses the in-process `FakePlanner` and `FakeSessions` from `fakes.py` (documented

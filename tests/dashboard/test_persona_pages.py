@@ -94,14 +94,12 @@ def test_ask_answer_and_shift_report_are_plain_text(page):
     assert report.locator('b, p, li').count() == 0
 
 
-def test_live_qr_dialog_shows_the_driver_url_and_narrow_headers_use_a_pages_menu(page):
+def test_live_qr_dialog_shows_the_driver_url_and_uses_the_shared_tabs(page):
     page.set_viewport_size({'width': 1280, 'height': 720})
     page.goto(UI + '/live')
-    expect(page.get_by_role('link', name='Agent', exact=True)).not_to_be_visible()
-    page.get_by_role('button', name='Pages').click()
-    for name in ('Agent', 'Fleet', 'Driver', 'Impact'):
-        expect(page.locator('.q-menu').get_by_text(name, exact=True)).to_be_visible()
-    page.keyboard.press('Escape')
+    for name in ('Home', 'Agent', 'Fleet', 'Driver', 'Impact'):
+        expect(page.locator('.pa-tabs').get_by_role('link', name=name, exact=True)).to_be_visible()
+    expect(page.locator('.pa-tabs a.on')).to_have_text('Live')
     page.get_by_role('button', name='Driver QR').click()
     dialog = page.get_by_role('dialog', name='Driver page QR code')
     expect(dialog.locator('img[src="/dashboard-static/driver-qr.svg"]')).to_be_visible()

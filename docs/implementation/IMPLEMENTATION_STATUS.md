@@ -86,7 +86,7 @@ A `postgres-0` restart left slot `integration_kind` with `wal_status = lost`, so
 - One Kafka broker with replication factor 1 on AKS. Three-broker evidence is local only.
 - `tools.demo_check` reports slot lag and WAL size but not the slot's `wal_status`.
 - The projection and API cover the five managed transformers. The other 20 appear through Prometheus.
-- Legacy fixture charger `ev-001` remains in `/devices` behind the `Show stale (1)` toggle.
+- Legacy fixture charger `ev-001` is hidden from the `/live` Devices tab (the `Show stale` toggle was removed).
 - Synthetic devices and a deterministic mock Investigator. No external model calls.
 
 ## Completed milestones

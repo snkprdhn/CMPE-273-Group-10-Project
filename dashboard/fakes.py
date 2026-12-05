@@ -19,6 +19,7 @@ import time
 import uuid
 
 from dashboard.aging import aging_factor
+from dashboard.chaos import Chaos
 from dashboard.persona_ui import pt, trigger_text
 from dashboard.planner_client import ATTRIBUTION, Reply, ask_body, normalize_state, settings_body
 from dashboard.sessions_client import parse_instant, validate_boost, validate_ready_by
@@ -353,7 +354,7 @@ class FakeSessions:
 
     def reset(self):
         now = self.clock()
-        self.cars, self.last = {}, now
+        self.cars, self.last, self.disorder_until = {}, now, 0.0
         for tx in (DEPOT, *DRIVER_TX):
             for n in range(1, 15):
                 device = f'ev-{tx[-3:]}-{n:02d}'
@@ -482,5 +483,38 @@ class FakeSessions:
         self._advance()
         return Reply(True, data=self._public(car))
 
+    async def disorder(self, seconds=60):
+        if isinstance(seconds, bool) or not isinstance(seconds, int) or not 5 <= seconds <= 300:
+            return Reply(False, error='disorder lasts 5 to 300 s', status=422)
+        self.disorder_until = self.clock() + seconds
+        return Reply(True, data={'until': stamp(self.disorder_until)})
+
+    async def disorder_status(self):
+        active = self.disorder_until > self.clock()
+        return Reply(True, data={'active': active, 'until': stamp(self.disorder_until) if active else None})
+
     async def close(self):
         pass
+
+
+OUTAGE = 15                   # fixture: seconds a restarted broker or Action pod is "down"
+
+
+class FakeChaos(Chaos):
+    """Always enabled, keeps the 5-minute cooldown, calls nothing, and simulates a short outage then recovery."""
+
+    def __init__(self, clock=time.time):
+        super().__init__(enabled=True, broker='grid-brokers-0', clock=clock, sender=lambda *a: None)
+        self.target = None
+
+    async def restart(self, target):
+        error = await super().restart(target)
+        if not error:
+            self.target = target
+        return error
+
+    def signals(self, now):
+        down = self.target is not None and now - self.last < OUTAGE
+        broker, action = down and self.target == 'broker', down and self.target == 'action'
+        return dict(scalars=dict(kafka_in=0.0 if broker else 1200.0, output_age_ms=45000.0 if broker else 2000.0,
+                                 duplicates=0.0, commands=12.0), lag={'integration-kind.action.control.v1': 4000.0 if action else 0.0})

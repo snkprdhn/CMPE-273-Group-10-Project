@@ -171,7 +171,7 @@ class SessionsClient:
         return reply
 
     async def _write(self, path, body):
-        device = body['device_id']
+        device = body.get('device_id', path)          # writes are spaced per car, or per path for fleet-wide ones
         if not self.configured:
             return Reply(False, error='fleet control is not configured')
         if self.clock() - self._writes.get(device, -1e9) < WRITE_GAP:
@@ -204,6 +204,22 @@ class SessionsClient:
         except ValueError as exc:
             return Reply(False, error=str(exc), status=422)
         return await self._write('/ready_by', body)
+
+    async def disorder(self, seconds=60):
+        """Late and shuffled telemetry for `seconds` (fleet POST /disorder). Reply data = {until}."""
+        if isinstance(seconds, bool) or not isinstance(seconds, int) or not 5 <= seconds <= 300:
+            return Reply(False, error='disorder lasts 5 to 300 s', status=422)
+        reply = await self._write('/disorder', {'seconds': seconds})
+        if reply.ok and not isinstance(reply.data.get('until'), str):
+            return Reply(False, error='the fleet sent an unexpected reply')
+        return reply
+
+    async def disorder_status(self):
+        """Reply data = {active, until} from fleet GET /disorder."""
+        reply = await self._get(('disorder',), '/disorder')
+        if reply.ok and not isinstance(reply.data, dict):
+            return Reply(False, error='the fleet sent an unexpected reply')
+        return reply
 
     async def close(self):
         await self.http.aclose()

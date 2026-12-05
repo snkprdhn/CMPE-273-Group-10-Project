@@ -190,8 +190,8 @@ protected, otherwise the registered 1 to 3.
 protected car is not newly throttled) and at the current rate otherwise; it is null when that rate is 0.
 `on_time` is `eta_ready <= departure_time`, so a van whose protection has just started is not reported late while
 full rate still makes its departure. `at_risk` is true when the target cannot be reached by departure even at
-7.2 kW from now. A protected charger restored by Action follows the demand model like any other, so its delivered
-rate can stay below 7.2 kW; the projection assumes full rate.
+7.2 kW from now. A protected (priority 100) or boosted charger demands the full 7.2 kW, so whenever it is not
+throttled it delivers the rate the projection assumes.
 
 Control-port endpoints (same bearer token and 1 KiB body limit as `/inject`):
 
@@ -200,6 +200,8 @@ Control-port endpoints (same bearer token and 1 KiB body limit as `/inject`):
 | `GET /sessions[?transformer=tx-004][&role=DRIVER\|DEPOT_VAN]` | | `{"sessions": [Session]}`; 400 on unknown or repeated parameters |
 | `GET /sessions/{device_id}` | | `Session`, 404 unknown |
 | `POST /boost` | `{"device_id", "minutes": 15\|30\|60}` | `Session`; 409 `{"error": "boost slots full", "retry_after_seconds": N}` |
+| `GET /disorder` | | `{"active": bool, "until": "...Z" or null}` |
+| `POST /disorder` | `{"seconds": 10..300}` (integer) | `{"until": "...Z"}`; while active every reading is sent 0..8 s after its event time (below the aggregation's 10 s watermark delay) and each tick's sends are shuffled |
 | `POST /ready_by` | `{"device_id", "ready_by": "...Z" (now+5 min..now+12 h), "target_soc_pct": 50..100}` | `Session` |
 
 Bodies must contain exactly the listed fields (400 otherwise); unknown devices return 404.

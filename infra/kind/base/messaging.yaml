@@ -54,6 +54,11 @@ spec:
       transaction.state.log.replication.factor: 1
       transaction.state.log.min.isr: 1
       transaction.max.timeout.ms: 900000
+      # Flink's exactly-once sinks take a new transactional ID per checkpoint (3 sinks x 2 subtasks every 2 s).
+      # The 7-day default kept ~1.8M IDs in broker heap and caused OutOfMemoryError; keep one hour instead.
+      transactional.id.expiration.ms: 3600000
+      producer.id.expiration.ms: 3600000
+      transaction.remove.expired.transaction.cleanup.interval.ms: 600000
     readinessProbe: {initialDelaySeconds: 15, timeoutSeconds: 5}
     livenessProbe: {initialDelaySeconds: 30, timeoutSeconds: 5}
   kafkaExporter:
