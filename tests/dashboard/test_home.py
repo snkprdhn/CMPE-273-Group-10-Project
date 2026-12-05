@@ -123,6 +123,16 @@ def test_heat_wave_rejected_plan_blocks_and_unavailable_agent_waits():
     assert ctx['reached'] == 2 and ctx['blocked'] == 'the plan was rejected'
 
 
+def test_heat_wave_adopts_an_action_already_holding_the_transformer():
+    held = action('old', 'tx-003', 'REDUCTION_CONFIRMED', 900.0, 40.0, 10)   # kept in recovery by the lowered limit
+    ctx = {'reached': 5, 'tx': 'tx-003', 'overload_at': 1000.0, 'plan_id': 'p'}
+    for _ in range(hp.HOLD_POLLS - 1):
+        ctx = dict(ctx, **hp.track_action(ctx, dict(actions=[held]), 'tx-003', 1000.0))
+    assert 'action_id' not in ctx
+    ctx = dict(ctx, **hp.track_action(ctx, dict(actions=[held]), 'tx-003', 1000.0))
+    assert ctx['action_id'] == 'old' and hp._confirmed(ctx)
+
+
 def test_rush_follows_its_own_action_from_overload_to_restore():
     t0 = 5000.0
     ctx = {'reached': 0, 'overload_at': t0}
@@ -348,7 +358,7 @@ def test_chaos_is_gated_rate_limited_and_scoped():
     clock, sent = Clock(), []
     off = Chaos(enabled=False, clock=clock, sender=lambda *a: sent.append(a))
     assert 'turned off' in run(off.restart('broker')) and not sent
-    assert 'grid-brokers' in Chaos(enabled=True, broker='postgres-0', clock=clock).blocked()
+    assert 'Kafka broker' in Chaos(enabled=True, broker='postgres-0', clock=clock).blocked()
     chaos = Chaos(enabled=True, broker='grid-brokers-1', clock=clock, sender=lambda *a: sent.append(a))
     assert run(chaos.restart('postgres')) == 'unknown drill'
     assert run(chaos.restart('broker')) == ''

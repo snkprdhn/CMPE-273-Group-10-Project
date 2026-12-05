@@ -30,6 +30,7 @@ RUSH_SECONDS = 90
 BURST_SECONDS = 30
 HEAT_MINUTES = 30
 DUP_GAP = 9.0                 # FleetData.control refuses two controls within 8 s; the dock asks for at least 3 s
+HOLD_POLLS = 15               # ticks to wait for a new Action saga before adopting one already holding the transformer
 SLACK = 3.0                   # seconds of clock skew allowed when matching an action to the rush that caused it
 RESTORED = ('RESTORE_DISPATCHED', 'COMPLETED')
 CONFIRMED = SETTLED + RESTORED
@@ -307,7 +308,14 @@ def track_action(ctx, obs, tx, since):
     else:
         hits = [x for x in actions if x.get('transformer_id') == tx and x.get('status') not in ('COMPLETED',)
                 and (epoch(x.get('transition_time')) or 0) >= since - SLACK]
+        # An action already holding tx (e.g. kept in recovery by a lowered plan limit) absorbs the rush, so no new one
+        # starts; adopt it after HOLD_POLLS observations without a new saga.
+        waits = ctx.get('held_polls', 0) + 1
+        if not hits and waits >= HOLD_POLLS:
+            hits = [x for x in actions if x.get('transformer_id') == tx and x.get('status') in SETTLED]
         a = min(hits, key=lambda x: epoch(x.get('transition_time')) or 0) if hits else None
+        if a is None:
+            return dict(held_polls=waits)
     if a is None:
         return {}
     return dict(action_id=a.get('action_id'), action_status=a.get('status'),

@@ -2,7 +2,7 @@
 
 The system runs on the AKS review cluster (`smart-grid-aks-review`, namespace `platform`). Read the [master guide](../MASTER_GUIDE.md) for the architecture, operations and the demo script. Earlier per-milestone logs were condensed in this file. The full history is in Git (`git log -- docs/implementation/IMPLEMENTATION_STATUS.md`) and privately in `.tools/backup/`.
 
-## Current milestone: product personas and planner agent (built locally, not deployed)
+## Current milestone: product personas and planner agent (deployed on AKS 2026-12-05)
 
 Design: [product direction](../design/PRODUCT_DIRECTION.md). AGENTS.md now allows small authored JS/CSS in NiceGUI, makes AKS the
 hosted target after small local testing, and allows Open-Meteo and OpenRouter calls with timeouts, budgets and fallbacks.
@@ -54,24 +54,38 @@ handover), one at a time, trackers driven by real state.
 
 Not rerun after the last edits: the full `make dashboard-test` suite (`test_live.py`, `test_grid_view.py`, browser tests).
 
-### AKS state found on 2026-12-04 (not fixed)
+### AKS rollout and incident fix (2026-12-05)
 
-`FlinkDeployment/aggregation` is `FAILED` since about 2026-12-03 22:40 UTC: `TimeoutException ... awaiting InitProducerId`
-after 1,000 restarts. The broker has restarted 265 times (`OutOfMemoryError: Java heap space`, 768m heap, 1536Mi limit).
-Without Flink there are no load windows, so `/live` shows no loads and no actions complete. A diagnostic
-`kafka-transactions.sh` exec on 2026-12-04 23:33 UTC added memory pressure and caused one extra broker restart (265th);
-it recovered in under a minute. Unverified hypothesis: transactional producer state from the Flink sink grows the broker
-heap until OOM. Fix options need approval: lower `transactional.id.expiration.ms` / `producer.id.expiration.ms`, or
-raise the heap, then restart the Flink job.
+Incident resolved. Root cause: the Flink exactly-once sink created a new transactional ID per checkpoint, which filled
+the broker heap until OOM. Fixes: `transactional.id.expiration.ms` and `producer.id.expiration.ms` 1 h, sink naming
+strategy `POOLING`, broker heap 1280m. Cluster resized to DS12_v2 pool `system12` plus D11_v2 pool `flinkd11` (Flink).
+Kafka runs 3 brokers: `grid-brokers-0` (combined controller+broker) and broker-only pool `replicas` (`grid-replicas-1/2`).
+All 183 partitions are RF 3 with min ISR 2. Rollout log and rollback notes: `.tools/aks-demo/rollout-2026-12-05.md`.
 
-## Deployed on AKS (last recorded rollout, 2026-11-28)
+New since 2026-12-04: `/home` cards "Failure and recovery" (restart a Kafka broker or the Action service) and
+"Out-of-order data", the `/impact` throughput counter, the held-plan completion fix, and `wal_status` in `tools.demo_check`.
+
+| Check | Result |
+|---|---|
+| Broker kill test (delete `grid-replicas-1`) | 183 under-replicated, 0 unavailable, Flink RUNNING; 0 under-replicated about 1 min later |
+| `/home` "Failure and recovery", "Restart Kafka broker" (`.tools/qa/aks/home_cases.py failover`) | PASS, `grid-replicas-1` recreated |
+| Scale burst, 5,000 devices for about 5 min | About 1,005 ev/s sustained at the Flink node limit (busy 98-100 %, lag bounded); devices beyond the 25x40 fixture topology go to the DLQ |
+| `/home` use cases (other cards, 2026-12-05) | heat wave, rush, depot, driver, cloud, messy, failover (Action), disorder, report: PASS |
+| `.venv/bin/python -m tools.demo_check` after the last ui rollout | 29 PASS, 0 WARN/FAIL |
+
+Backup demo video: `.tools/demo-video/gridbalance-demo.webm` (2:33), recorded by `.tools/demo-video/record.py`.
+
+## Deployed on AKS (last recorded rollout, 2026-12-05)
 
 | Deployment | Image |
 |---|---|
-| `Deployment/api` | `smartgridevreview9e9.azurecr.io/smart-grid-kind/api@sha256:512122de8f00760f567fd17c959e0cab0972b214fc7db720cc1e1a16c1f16909` |
-| `Deployment/projection` | `smartgridevreview9e9.azurecr.io/smart-grid-kind/api@sha256:3bcb2e51e6b9eecd8ab9ce541a6e4e8a0d6cf1981fa58f30f96780e18da4a825` |
-| `Deployment/ui` | `smartgridevreview9e9.azurecr.io/smart-grid-kind/ui@sha256:96ca9f1b6f9a7becb9abc615b6f66dfb5dcf6bb2a9db0e473078795f5abdf7f5` |
-| `Deployment/fleet` | `smartgridevreview9e9.azurecr.io/smart-grid-kind/fleet@sha256:cc81a1355dcbfc2d87c9314635bc835fa1c79148c59142c90bc994d9dfd8ceb2` |
+| `Deployment/api` | `smartgridevreview9e9.azurecr.io/smart-grid-kind/api@sha256:55f9dd24a3f9ed27679222a556285142a104033fd01db43fbf558731c03295e7` |
+| `Deployment/projection` | `smartgridevreview9e9.azurecr.io/smart-grid-kind/api@sha256:55f9dd24a3f9ed27679222a556285142a104033fd01db43fbf558731c03295e7` |
+| `Deployment/ui` | `smartgridevreview9e9.azurecr.io/smart-grid-kind/ui@sha256:d6e4e0e72ce5d64172f4f32e8ae00f34c5ded3bd432f0048537ffe0159393ad9` |
+| `Deployment/fleet` | `smartgridevreview9e9.azurecr.io/smart-grid-kind/fleet@sha256:dbd3d28435245340596af87ba68c3c6af2fd4ac28f7be931486ef2efb24922a6` |
+| `Deployment/action` | `smartgridevreview9e9.azurecr.io/smart-grid-kind/action@sha256:b0487c04088a4a6ba4c655cbb7e38dfc6ec7bb5d32d31e8a5508e31f476ddbc6` |
+| `Deployment/planner` | `smartgridevreview9e9.azurecr.io/smart-grid-kind/planner@sha256:8a654360e995c0ab6a8e4004d94e5808334ed6594b2d160874bd3c6a1f4bbf5e` |
+| `FlinkDeployment/aggregation` | `smartgridevreview9e9.azurecr.io/smart-grid-kind/aggregation@sha256:ca6d300b386b97c41f02dff0b3183820d41308e8527b0008db5ae8dae3e3bac2` |
 
 Rollback templates are in `.tools/aks-demo/` and `.tools/aks-review/phase1-2/`. The digests of the other workloads are in `.tools/aks-demo/images.json`. The retention and TTL change in commit `b4b1ce3` has no recorded rollout here.
 
@@ -83,11 +97,14 @@ A `postgres-0` restart left slot `integration_kind` with `wal_status = lost`, so
 
 ## Limitations
 
-- One Kafka broker with replication factor 1 on AKS. Three-broker evidence is local only.
-- `tools.demo_check` reports slot lag and WAL size but not the slot's `wal_status`.
+- Kafka has a single KRaft controller (`grid-brokers-0`; Strimzi 0.45 cannot scale controllers), and all three brokers share one node.
+- The projection containers crash on `NOT_COORDINATOR` during broker config rolls and recover by restart.
+- KafkaConnect storage topics still use replication factor 1 in their config.
+- Fixed 2026-12-05: the heat-wave card timed out when an earlier action still held the transformer in `RECOVERY_MONITORING` (the lowered plan limit keeps load above recovery), so the rush opened no new action. Cards now adopt the holding action after `HOLD_POLLS` (15 ticks, 45 s); UI `ui@sha256:30c55065…`; `home_cases.py heat_wave` PASS on AKS. The backup video `.tools/demo-video/gridbalance-demo.webm` still shows the old timeout; re-record with `.tools/demo-video/record.py` during rehearsal, after the active heat-wave plan expires (the recorder needs a fresh proposal to approve).
+- Known flaky browser tests: `test_browser` keyboard review and `test_live` ev_rush.
 - The projection and API cover the five managed transformers. The other 20 appear through Prometheus.
 - Legacy fixture charger `ev-001` is hidden from the `/live` Devices tab (the `Show stale` toggle was removed).
-- Synthetic devices and a deterministic mock Investigator. No external model calls.
+- Synthetic devices and a deterministic mock Investigator. The planner calls OpenRouter for explanations and Ask, with a template fallback.
 
 ## Completed milestones
 
@@ -112,4 +129,4 @@ A `postgres-0` restart left slot `integration_kind` with `wal_status = lost`, so
 
 ## Next
 
-Fix the AKS broker OOM and restart Flink, then roll out the new images (topic first, then action, fleet, planner, ui) by digest per the runbook and walk the demo story. Later: Instana, three brokers, scale testing, mobile layout.
+Rehearse the demo on Sunday, then freeze the cluster. Later: Instana, mobile layout, rotate the OpenRouter key.
