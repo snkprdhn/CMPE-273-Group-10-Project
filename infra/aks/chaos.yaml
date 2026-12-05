@@ -17,7 +17,7 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: [pods]
-    resourceNames: [grid-brokers-0, grid-brokers-1, grid-brokers-2]
+    resourceNames: [grid-brokers-0, grid-brokers-1, grid-brokers-2, grid-replicas-1, grid-replicas-2]
     verbs: [delete]
   - apiGroups: [apps]
     resources: [deployments]

@@ -8,6 +8,7 @@ every 3 s while it runs. Each tracker step advances only when the polled state s
 Every dynamic value placed into raw HTML goes through html.escape(); the agent's report is rendered as plain text.
 """
 import asyncio
+from datetime import datetime, timedelta, timezone
 import hashlib
 from html import escape
 import time
@@ -57,7 +58,7 @@ SCENARIOS = {
         watch=(('/live', 'Live: tx-003 and the decision log'),),
         steps=('EV rush sent', 'Overload seen', 'Throttle sent', 'Reduction confirmed', 'Restored')),
     'depot': dict(
-        title='Depot departure crunch', persona='Fleet manager', span=1, timeout=200,
+        title='Depot departure crunch', persona='Fleet manager', span=1, timeout=300,
         problem='The SJ Logistics depot on tx-004 overloads while some vans must leave within the hour.',
         does='Vans that would miss their departure stay at full rate. Vans leaving later are slowed and still finish on time.',
         watch=(('/fleet', 'Fleet: protected and slowed vans'),),
@@ -710,6 +711,8 @@ class Runner:
             if not ok:
                 return fail(error)
             self.update(run, dict(overload_at=self.clock()))
+            if kind == 'depot':
+                await self.departing_vans()
         elif kind == 'driver':
             reply = await self.sessions.sessions(role='DRIVER')
             if not reply.ok:
@@ -808,8 +811,17 @@ class Runner:
             return self.finish(run, 'stopped', ctx['blocked'])
         if now - run['started'] >= spec['timeout']:
             if ctx['reached'] >= spec.get('complete_at', len(spec['steps'])):
-                return self.finish(run, 'done', note='Boost was not used, so the car kept smart charging.' if kind == 'driver' else '')
+                return self.finish(run, 'done', note=('Boost is on; the car returns to full rate when the grid limit lifts.' if ctx.get('boost') else 'Boost was not used, so the car kept smart charging.') if kind == 'driver' else '')
             return self.finish(run, 'timeout')
+
+    async def departing_vans(self):
+        """Give the three emptiest depot vans a 6-minute departure so the fleet protects them (priority 100)."""
+        reply = await self.sessions.sessions(transformer=DEPOT_TX)
+        vans = sorted((s for s in (reply.data if reply.ok else []) if s.get('role') == 'DEPOT_VAN'),
+                      key=lambda s: number(s.get('soc_pct')) or 0)[:3]
+        when = datetime.now(timezone.utc) + timedelta(minutes=6)
+        for van in vans:
+            await self.sessions.ready_by(van['device_id'], when, 100)   # best effort: the card shows if none got protected
 
     async def approve(self, plan_id):
         """Approve the plan the running heat-wave use case is waiting for, and nothing else."""

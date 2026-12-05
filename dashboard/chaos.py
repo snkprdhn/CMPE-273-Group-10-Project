@@ -14,7 +14,8 @@ import urllib.request
 
 SA = '/var/run/secrets/kubernetes.io/serviceaccount'
 NAMESPACE = 'platform'
-BROKERS = ('grid-brokers-0', 'grid-brokers-1', 'grid-brokers-2')
+# AKS adds broker-only pool `replicas` (nodes 1, 2): Strimzi 0.45 cannot scale the controller pool.
+BROKERS = ('grid-brokers-0', 'grid-brokers-1', 'grid-brokers-2', 'grid-replicas-1', 'grid-replicas-2')
 TARGETS = ('broker', 'action')
 COOLDOWN = 300
 TIMEOUT = 5
@@ -56,7 +57,7 @@ class Chaos:
         if not self.enabled:
             return 'failure drills are turned off on this deployment'
         if self.broker not in BROKERS:
-            return 'the broker to restart is not one of grid-brokers-0..2'
+            return 'the broker to restart is not a known Kafka broker pod'
         wait = COOLDOWN - (self.clock() - self.last)
         return f'one drill per 5 minutes, next in about {math.ceil(wait / 60)} min' if wait > 0 else ''
 
