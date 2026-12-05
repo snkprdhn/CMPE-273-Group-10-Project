@@ -64,7 +64,7 @@ def test_heat_wave_proposal_is_pinned_on_agent_and_reaches_the_live_banner(page)
     page.goto(UI + '/live')
     banner = page.locator('.pa-banner')
     expect(banner).to_contain_text('tx-003 · Heat forecast · new limit 80.8 % (now 95.0 %)', timeout=10000)
-    for name in ('Agent', 'Fleet', 'Driver', 'Impact', 'Grafana', 'Operations console'):
+    for name in ('Agent', 'Fleet', 'Driver', 'Impact', 'Grafana'):
         expect(page.get_by_role('link', name=name, exact=True)).to_be_visible()
     banner.get_by_role('button', name='Approve').click()
     expect(page.get_by_text('Plan approved.')).to_be_visible(timeout=5000)

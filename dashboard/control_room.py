@@ -729,7 +729,6 @@ def register(planner=None):
                     for name in (TAB_OPS, TAB_MAP, TAB_TX, TAB_DEV, TAB_PIPE):
                         ui.tab(name)
                 clock = ui.label('').classes('muted text-sm cr-clock')
-                ui.link('Operations console', '/operator')
             with ui.tab_panels(tabs, value=TAB_OPS, keep_alive=True).classes('w-full'):
                 with ui.tab_panel(TAB_OPS):
                     with ui.element('div').classes('cr-stage-grid'):
