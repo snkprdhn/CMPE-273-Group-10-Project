@@ -113,7 +113,7 @@ checkpoint disk is ReadWriteOnce.
 |---|---|---|
 | Fleet | `Deployment/fleet`, [fleet.yaml](fleet.yaml) | 25 transformers x 40 devices, 200 events/s, five managed transformers. Control port 8003 (token in Secret `fleet-control`). |
 | Control room | `https://<host>/` and `/live`, `/operator` for the console | `DASHBOARD_HOME=live` makes `/` the control room. |
-| Grafana | `https://<host>/grafana/` | Anonymous Viewer, five dashboards from `observability/demo_dashboards.py`, route in [edge.yaml](edge.yaml). |
+| Grafana | `https://<host>/grafana/` | Anonymous Viewer, five dashboards from `observability/demo_dashboards.py` (home: System overview, set as the org home dashboard), route in [edge.yaml](edge.yaml). |
 | Action scope | `CONTROL_TRANSFORMERS`, `ACTION_AUTO_COMPENSATE` | Held plans are retried with approved compensation. |
 | Projection scope | `PROJECTION_SCOPE=context` | Managed inventory only. Add transformers with `tools.fleet_context` and `projection.live_context` (about 24 chargers per Registry call). |
 
@@ -333,7 +333,7 @@ k exec grid-connect-connect-0 -- curl -fsS --max-time 5 \
   `k annotate kafkaconnector integration-kind strimzi.io/restart-task=0 --overwrite`,
   then recheck REST status. The previously verified recovery used the
   existing replication slot after a PostgreSQL connectivity timeout.
-- In a fresh browser open `/` and `/live` (KPI strip, heat map, action feed), `/operator` (Flow Map, Alerts & actions) and `/grafana/d/grid-control-room`. Trigger an overload on `tx-003` from the fault panel and watch the action go from plan to restore. `tools.demo_check` covers the same ground without a browser.
+- In a fresh browser open `/` and `/live` (KPI strip, heat map, action feed), `/operator` (Flow Map, Alerts & actions) and `/grafana/` (System overview home). Trigger an overload on `tx-003` from the fault panel and watch the action go from plan to restore. `tools.demo_check` covers the same ground without a browser.
 - If a targeted rollout fails, capture the failure and restore the exact
   previous digest, then rerun readiness and the hosted smoke path. For UI use
   `k set image deployment/ui "ui=$(cat "$REVIEW_DIR/$rev-previous-image")"`
