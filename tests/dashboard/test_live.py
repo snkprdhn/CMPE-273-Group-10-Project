@@ -94,10 +94,16 @@ def test_ev_rush_overloads_the_chosen_transformer_and_the_pipeline_reacts(page, 
     expect(detail).to_have_attribute('aria-label', re.compile('tx-001 +load and actions'), timeout=5000)
     sent = [r for r in backend_log() if r['method'] == 'POST' and r['path'] in ('/overload', '/inject')]
     assert sent[-1]['path'] == '/overload' and json.loads(sent[-1]['body']) == {'transformer': 'tx-001', 'seconds': 90}
-    # A second control inside the rate-limit window is refused, visibly.
-    page.get_by_role('button', name='Delayed packets', exact=True).click()
-    expect(page.get_by_text('Not sent: wait a few seconds between controls')).to_be_visible(timeout=5000)
+    # Quick consecutive clicks cannot get lost: the dock is disabled with a countdown until the next control is allowed.
+    delayed = page.get_by_role('button', name='Delayed packets', exact=True)
+    expect(delayed).to_be_disabled()
+    expect(page.get_by_role('button', name='6 PM EV rush (tx-001)')).to_be_disabled()
+    expect(page.locator('.cr-cool')).to_have_text(re.compile(r'next control in [1-8] s'))
+    delayed.click(force=True)                                                       # a click on the disabled button does nothing
+    page.wait_for_timeout(300)
     assert len([r for r in backend_log() if r['path'] == '/inject']) == 0
+    expect(delayed).to_be_enabled(timeout=10000)
+    expect(page.locator('.cr-cool')).to_have_text('')
     # The overload shows up as a critical node, then the Action service throttles it and the numbers move.
     topology = page.locator('.nicegui-echart').nth(1)
     expect(topology).to_have_attribute('aria-label', re.compile(r'the data for tx-001 is 37, [\d.]+, 120'), timeout=15000)
@@ -275,7 +281,7 @@ def test_devices_tab_lists_the_70_chargers_and_proves_priority_protection(page, 
     page.get_by_role('tab', name='Devices (1,000)').click()
     expect(page.get_by_text('930 monitor-only devices are aggregated per transformer; 70 controllable EV chargers are tracked individually below.')).to_be_visible(timeout=8000)
     expect(page.get_by_text('Throttled 10 · Spared 2 · Normal 58 · 70 chargers')).to_be_visible(timeout=15000)
-    for label in ('Device ID', 'Transformer', 'Priority', 'Departure (UTC)', 'Rate (now / max kW)', 'Min kW', 'Last command', 'State', 'Freshness'):
+    for label in ('Device ID', 'Transformer', 'Priority', 'Departure (PT)', 'Rate (now / max kW)', 'Min kW', 'Last command', 'State', 'Freshness'):
         expect(page.locator('th', has_text=label).first).to_be_visible()
     expect(page.locator('th', has_text='Good')).to_be_visible()
     state = page.get_by_role('combobox', name='State')
@@ -310,11 +316,15 @@ def test_the_rush_button_keeps_naming_the_transformer_it_just_hit(page, servers)
 def test_the_automatic_rush_target_stays_after_the_click_and_a_row_opens_in_view(page, servers):
     live(page)
     button = page.get_by_role('button', name=re.compile(r'6 PM EV rush \(tx-00\d\)'))
-    expect(button).to_have_text(re.compile('tx-001'))
+    expect(button).to_have_text(re.compile('tx-003'))                                       # no agent plan: the selected (followed) transformer
+    page.get_by_role('combobox', name='Transformer', exact=True).click()
+    page.get_by_role('option', name='tx-002').click()
+    expect(button).to_have_text(re.compile('tx-002'), timeout=5000)                         # follows the selection
     button.click()
-    expect(page.get_by_text('Sent: 6 PM EV rush on tx-001 for 90 s.')).to_be_visible(timeout=5000)
+    expect(page.get_by_text('Sent: 6 PM EV rush on tx-002 for 90 s.')).to_be_visible(timeout=5000)
+    page.get_by_role('button', name='Follow incidents').click()
     page.wait_for_timeout(9000)
-    expect(button).to_have_text(re.compile('tx-001'))                                       # tx-001 is busy now, but the button must not relabel
+    expect(button).to_have_text(re.compile('tx-002'))                                       # tx-002 is busy now, but the button must not relabel
     page.set_viewport_size({'width': 1440, 'height': 900})
     page.get_by_role('tab', name='Transformers (25)').click()
     page.locator('.q-table tbody tr', has_text='tx-004').click()

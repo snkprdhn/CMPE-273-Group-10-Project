@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build a source-only layer for the AKS review cluster, push it to ACR, record its digest.
-#   infra/aks/build-layer.sh <fleet|aggregation|action|ui|api|registry> <tag>
+#   infra/aks/build-layer.sh <fleet|aggregation|action|ui|api|registry|planner> <tag>
 # Reads base digests from .tools/aks-demo/bases.env and writes .tools/aks-demo/images.json.
 # The rollout itself is separate (tools.aks_demo apply, or kubectl set image) and needs approval.
 set -euo pipefail

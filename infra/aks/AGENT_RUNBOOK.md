@@ -122,7 +122,7 @@ The pending projection split uses a newly built `api` image digest for both cont
 Build and roll out a code change with source-only layers over the published digests (no emulated dependency build):
 
 ```bash
-infra/aks/build-layer.sh <fleet|aggregation|action|ui|api|registry> <tag>      # builds, pushes, records the digest
+infra/aks/build-layer.sh <fleet|aggregation|action|ui|api|registry|planner> <tag>  # builds, pushes, records the digest
 .venv/bin/python -m tools.aks_demo render Deployment/ui                # inspect what will be applied
 .venv/bin/python -m tools.aks_demo apply Deployment/ui                 # scoped apply by digest
 .venv/bin/python -m tools.demo_check                                   # read-only checklist, exit 1 on a failure
@@ -137,6 +137,25 @@ Flink handled about 1,100 records/s on its node, so keep devices x (1 / 5 s) und
 Keep the previous digest (`.tools/aks-demo/ui-previous-image.txt` and the other `*-previous-image` notes) and roll back with `kubectl set image`.
 Do not restart Action, PostgreSQL or Kafka during the demonstration: the closed loop recovers by itself, but a held plan takes about a minute to retry.
 A Flink spec change restarts the job statelessly; open windows are re-emitted and Action keeps the first copy.
+
+#### Planner rollout
+
+Not yet executed. Verify the target, spending limit and budget first, and record the current `action`, `fleet` and `ui` digests as rollback notes. The topic must exist before the new Action image starts: Action subscribes to `grid.plan.v1`, and Kafka auto topic creation is off.
+
+```bash
+k() { .venv/bin/kubectl --kubeconfig .tools/aks-review/kubeconfig --context smart-grid-aks-review -n platform "$@"; }
+k create secret generic planner-runtime --from-literal=PLANNER_TOKEN=$(openssl rand -hex 24) \
+  --from-file=OPENROUTER_API_KEY=.tools/secrets/openrouter.key              # key file stays local and ignored
+.venv/bin/python -m tools.aks_demo apply KafkaTopic/plan                   # integration-kind.grid.plan.v1
+for t in planner action fleet ui; do infra/aks/build-layer.sh "$t" <tag>; done
+.venv/bin/python -m tools.aks_demo apply planner                           # Deployment, Service, platform NetworkPolicies
+.venv/bin/python -m tools.aks_demo render NetworkPolicy/prometheus-planner-ingress \
+  | .venv/bin/kubectl --kubeconfig .tools/aks-review/kubeconfig --context smart-grid-aks-review apply -f -   # observability namespace
+.venv/bin/python -m tools.aks_demo apply Deployment/action Deployment/fleet Deployment/ui
+.venv/bin/python -m tools.demo_check
+```
+
+`tools.aks_demo apply` always passes `-n platform`, so the Prometheus ingress rule, which lives in `observability`, is applied separately. Without `OPENROUTER_API_KEY` the planner uses its template explanations. Roll back by scaling `Deployment/planner` to 0 and restoring the previous Action, fleet and UI digests. Release active plans before rolling Action back: the previous Action image does not expire operating limits, so a lowered policy would stay in force.
 
 Rules learned from restarts on this cluster:
 

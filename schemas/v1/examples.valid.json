@@ -1305,5 +1305,54 @@
         "data_age_seconds": 0
       }
     }
+  },
+  {
+    "name": "PlanPayload",
+    "schema": "PlanPayload",
+    "value": {
+      "plan_id": "6f1f5c9e-2b7a-4c1e-9d3a-1b2c3d4e5f60",
+      "transformer_id": "tx-003",
+      "kind": "OPERATING_LIMIT",
+      "trigger": "WEATHER",
+      "valid_from": "2026-12-07T01:00:00Z",
+      "valid_until": "2026-12-07T04:00:00Z",
+      "rating_factor": 0.85,
+      "ambient_temp_c": 40.0,
+      "warning_pct": 68.0,
+      "critical_pct": 80.75,
+      "recovery_pct": 63.75,
+      "approved_by": "OPERATOR",
+      "reason": "Forecast 40 C lowers the safe rating to 85% (IEEE C57.91)."
+    }
+  },
+  {
+    "name": "Plan",
+    "schema": "Plan",
+    "value": {
+      "event_id": "b058acf6-ea9d-51a8-a070-9e0f3820132a",
+      "event_type": "plan.approved",
+      "schema_version": 1,
+      "source": "planner",
+      "event_time": "2026-12-07T01:00:00Z",
+      "ingested_at": "2026-12-07T01:00:00Z",
+      "correlation_id": "6f1f5c9e-2b7a-4c1e-9d3a-1b2c3d4e5f60",
+      "causation_id": null,
+      "payload": {
+        "plan_id": "6f1f5c9e-2b7a-4c1e-9d3a-1b2c3d4e5f60",
+        "transformer_id": "tx-003",
+        "kind": "OPERATING_LIMIT",
+        "trigger": "WEATHER",
+        "valid_from": "2026-12-07T01:00:00Z",
+        "valid_until": "2026-12-07T04:00:00Z",
+        "rating_factor": 0.85,
+        "ambient_temp_c": 40.0,
+        "warning_pct": 68.0,
+        "critical_pct": 80.75,
+        "recovery_pct": 63.75,
+        "approved_by": "OPERATOR",
+        "reason": "Forecast 40 C lowers the safe rating to 85% (IEEE C57.91)."
+      }
+    },
+    "key": "tx-003"
   }
 ]

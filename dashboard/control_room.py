@@ -3,12 +3,14 @@ import asyncio
 from datetime import datetime, timezone
 from html import escape
 import json
+import math
 import os
 
+from fastapi import Request
 from nicegui import app, background_tasks, ui
 
-from dashboard import control_charts as charts
-from dashboard.fleet_data import COUNTED, DEMAND_CHARGE, FleetData, HELD_STATES, SETTLED, charger_state, epoch, from_environment, partition_chargers, throttling_actions
+from dashboard import control_charts as charts, persona_ui
+from dashboard.fleet_data import COUNTED, DEMAND_CHARGE, FleetData, HELD_STATES, NAMEPLATE, SETTLED, charger_state, epoch, from_environment, partition_chargers, throttling_actions
 
 CSS = '''
 body.cr { background:#09090b; color:#e4e4e7; }
@@ -84,6 +86,8 @@ body.cr { background:#09090b; color:#e4e4e7; }
 .cr-log-row.click { cursor:pointer; } .cr-log-row.click:hover { background:#27272a; }
 .cr-chip { display:inline-flex; align-items:center; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:600; background:#27272a; color:#fbbf24; border:1px solid #3f3f46; white-space:nowrap; }
 .cr-dock { background:#18181b; border-top:1px solid #27272a; color:#e4e4e7; }
+.cr-plan { width:100%; background:#38bdf814; border:1px solid #38bdf8; border-radius:10px; padding:6px 12px; color:#bae6fd; font-size:13px; }
+.cr-cool { font-size:12px; color:#fbbf24; white-space:nowrap; }
 .cr-feed td, .cr-feed th { padding:5px 8px; font-size:13px; text-align:left; border-bottom:1px solid #27272a; }
 .cr-feed td { white-space:nowrap; }
 .cr-feed th { color:#a1a1aa; white-space:nowrap; font-weight:700; font-size:11px; letter-spacing:.08em; text-transform:uppercase; }
@@ -112,6 +116,28 @@ def count(value, noun):
 
 def fmt(value, digits=0, default='–'):
     return default if value is None else f'{value:,.{digits}f}'
+
+
+def _moment(value):
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            return datetime.fromtimestamp(value, timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+    return persona_ui.parse(value)
+
+
+def pt_time(value, seconds=True, default='–'):
+    """'15:42:23' (or '15:42') in Pacific time for an ISO timestamp, epoch seconds or aware datetime; `default` otherwise."""
+    moment = _moment(value)
+    if moment is None:
+        return default
+    return persona_ui.pacific(moment).strftime('%H:%M:%S' if seconds else '%H:%M')
+
+
+def pt_clock(moment):
+    """Header clock: '2026-12-04 15:43:00 PT'."""
+    return persona_ui.pacific(moment).strftime('%Y-%m-%d %H:%M:%S') + ' PT'
 
 
 SHORT = dict(RECOVERY_MONITORING='recovering', COMMANDS_DISPATCHED='throttling', REDUCTION_CONFIRMED='reduced', RESTORE_DISPATCHED='restoring',
@@ -152,7 +178,7 @@ def tile_value(tile):
 def decision(a, utilization=None):
     """One sentence for one action row. Every dynamic value is a number or goes through escape()."""
     tx, status = escape(str(a.get('transformer_id', '?'))), a.get('status')
-    when = escape(str(a.get('transition_time', ''))[11:19])
+    when = escape(pt_time(a.get('transition_time'), default=''))
     selected, acked = int(a.get('selected_device_count') or 0), int(a.get('acknowledged_device_count') or 0)
     target, confirmed = a.get('target_reduction_kw') or 0, a.get('confirmed_reduction_kw') or 0
     kw = f'{fmt(confirmed)}/{fmt(target)} kW confirmed'
@@ -194,19 +220,49 @@ def busy(transformer):
     return bool(transformer.get('incident')) or transformer.get('band') == 'critical'
 
 
-def rush_target(transformers, default=DOCK_TARGETS[2], current=None):
-    """The managed transformer a 6 PM EV rush should hit: the least loaded one that has no incident right now.
+def rush_target(heroes, planned=(), selected=None, default=DOCK_TARGETS[2]):
+    """The managed transformer a 6 PM EV rush should hit by default.
 
-    A `current` target that is still quiet is kept, so the dock only retargets when its transformer becomes busy.
+    The first transformer with an ACTIVE or PROPOSED agent plan (`planned`, in preference order), else the selected
+    transformer, else tx-003. Only managed transformers (`heroes`) can be targets; with none of those, the first hero.
     """
-    heroes = {n: t for n, t in transformers.items() if t.get('managed')}
-    quiet = {n: t for n, t in heroes.items() if not busy(t)}
-    if current in quiet:
-        return current
-    pool = quiet or heroes
-    if not pool:
-        return default
-    return min(pool, key=lambda n: (pool[n].get('utilization') if pool[n].get('utilization') is not None else 1e9, n))
+    heroes = list(heroes)
+    for name in (*planned, selected, default):
+        if name in heroes:
+            return name
+    return heroes[0] if heroes else default
+
+
+def dock_state(pending, wait):
+    """(buttons enabled, indicator text) for the chaos dock: disabled while a call is in flight and during the cooldown."""
+    if pending:
+        return False, 'sending…'
+    if wait > 0:
+        return False, f'next control in {math.ceil(wait)} s'
+    return True, ''
+
+
+TRIGGER_WORDS = dict(WEATHER='heat forecast', PATTERN='repeated overloads')
+
+
+def plan_text(plan):
+    """'tx-003 · safe limit lowered to 80.8 % (heat forecast) until 4:46 PM PT' for one ACTIVE plan (fleet_data.active_plans)."""
+    why = TRIGGER_WORDS.get(plan.get('trigger'), str(plan.get('trigger') or 'agent plan').lower().replace('_', ' '))
+    until = '' if plan.get('valid_until') is None else f' until {persona_ui.clock_text(_moment(plan["valid_until"]))} PT'
+    return f'{plan["transformer"]} · safe limit lowered to {fmt(plan["critical"], 1)} % ({why}){until}'
+
+
+def saga_limit(action, trigger_pct, plan):
+    """The agent limit to name on the stepper for `action`, or None.
+
+    The plan's critical % when a plan is in force and the action is idle, fired below the nameplate limit, or moved
+    after the plan started; an older overload that fired at the nameplate limit keeps its plain wording."""
+    if not plan:
+        return None
+    if action is None or trigger_pct is None or trigger_pct < NAMEPLATE['critical_pct']:
+        return plan['critical']
+    moved = epoch(action.get('transition_time'))
+    return plan['critical'] if plan.get('valid_from') is None or moved is not None and moved >= plan['valid_from'] else None
 
 
 def explain(exc):
@@ -243,16 +299,19 @@ def saga_action(actions, tx, now=None):
     return None
 
 
-def saga_steps(action, trigger_pct=None, name='', spared=None):
+def saga_steps(action, trigger_pct=None, name='', spared=None, limit=None):
     """The closed control loop for one transformer as a strip of seven steps (HTML, every dynamic value escaped).
 
     Overload, plan + outbox, dispatched (CDC), acks x/y, reduction confirmed, recovery monitoring, restored. A poll that
     skipped states still shows every earlier step as done. A safe-hold status marks its step red with "safe hold".
+    `limit` is the agent plan's critical % when one is in force: the overload step and the idle note name it.
     """
+    agent = f'agent limit {fmt(limit, 1)} %' if isinstance(limit, (int, float)) and not isinstance(limit, bool) else None
     status = action.get('status') if action else None
     tx = escape(str((action or {}).get('transformer_id') or name or ''))
     if action is None or (status not in SAGA_STEP and status not in HELD_STATES):
-        idle = f'status {escape(str(status))}' if action else f'Monitoring {tx}: no active incident, the saga starts at 95 % of capacity.'
+        start = f'{fmt(limit, 1)} % of capacity (agent limit, nameplate 95 %)' if agent else '95 % of capacity'
+        idle = f'status {escape(str(status))}' if action else f'Monitoring {tx}: no active incident, the saga starts at {start}.'
         steps = ''.join(f'<div class="cr-step todo" role="listitem">{escape(label)}</div>' for label in SAGA)
         return (f'<div class="cr-saga" role="list" aria-label="Control saga for {tx}">{steps}</div>'
                 f'<div class="cr-note">{idle}</div>')
@@ -278,6 +337,8 @@ def saga_steps(action, trigger_pct=None, name='', spared=None):
         text = escape(label)
         if i == 0 and trigger_pct is not None:
             text = f'{text} at {fmt(trigger_pct)} %'
+        if i == 0 and agent:
+            text = f'{text} ({agent})'
         elif i == 3 and state not in ('todo', 'skip'):
             text = f'Acks {acked}/{selected}'
         elif i == 4 and state not in ('todo', 'skip') and confirmed:
@@ -326,7 +387,7 @@ def action_commands(action_id, chargers):
         if last and last.get('action_id') == action_id:
             rows.append(dict(device=c['id'], tx=c['tx'], priority=c.get('priority'), outcome=last.get('outcome') or '?',
                              rate=f'{fmt(last.get("previous"), 1)} → {fmt(last.get("applied"), 1)} kW',
-                             at=str(last.get('at') or '')[11:19] or '–'))
+                             at=pt_time(last.get('at'))))
     return rows
 
 
@@ -362,7 +423,7 @@ TX_COLUMNS = [column('id', 'ID'), column('band', 'Band'), column('utilization', 
 INVENTORY_COLUMNS = [column('id', 'Transformer'), column('good', 'Good', align='right'), column('estimated', 'Estimated', align='right'),
                      column('missing', 'Missing', align='right'), column('late', 'Late', align='right'), column('ev', 'EV kW', align='right'),
                      column('meter', 'Meter kW', align='right'), column('solar', 'Solar kW', align='right')]
-CHARGER_COLUMNS = [column('id', 'Device ID'), column('tx', 'Transformer'), column('priority', 'Priority', align='right'), column('departure', 'Departure (UTC)'),
+CHARGER_COLUMNS = [column('id', 'Device ID'), column('tx', 'Transformer'), column('priority', 'Priority', align='right'), column('departure', 'Departure (PT)'),
                    column('rate', 'Rate (now / max kW)', sortable=False), column('minimum', 'Min kW', align='right'),
                    column('last', 'Last command (outcome, applied kW, time)', sortable=False), column('state', 'State'), column('freshness', 'Freshness')]
 BAND_ALL, STATE_ALL = 'All bands', 'All states'
@@ -411,9 +472,9 @@ def charger_rows(chargers, actions, transformer='All', priority='All', state=STA
             continue
         last = c['last']
         rows.append(dict(
-            id=c['id'], tx=c['tx'], priority=c['priority'], departure=str(c['departure'])[11:16] if isinstance(c['departure'], str) and len(c['departure']) >= 16 else '–',
+            id=c['id'], tx=c['tx'], priority=c['priority'], departure=pt_time(c['departure'], seconds=False),
             rate=f'{fmt(c["rate"], 1)} / {fmt(c["maximum"], 1)}', minimum=rounded(c['minimum']), state=kind, freshness=c['freshness'].title(),
-            last='–' if not last else f'{last["outcome"] or "?"} · {fmt(last["applied"], 1)} kW · {str(last["at"])[11:19]}'))
+            last='–' if not last else f'{last["outcome"] or "?"} · {fmt(last["applied"], 1)} kW · {pt_time(last["at"])}'))
     return rows
 
 
@@ -459,8 +520,29 @@ def throttled_by_transformer(actions):
     return held
 
 
-def register():
-    """Create the shared poller and the /live page. Call once from dashboard.app.configure()."""
+class PlanFeed:
+    """The planner as the proposal banner sees it. Every state the banner reads is also handed to `on_state`, so the
+    plan strip, the bands and the charts of /live reuse that read instead of polling the planner again."""
+
+    def __init__(self, planner, on_state):
+        self._planner, self._on_state = planner, on_state
+
+    def __getattr__(self, name):
+        return getattr(self._planner, name)
+
+    async def state(self):
+        state = await self._planner.state()
+        try:
+            self._on_state(state)
+        except Exception:          # a display problem must never stop the banner
+            pass
+        return state
+
+
+def register(planner=None):
+    """Create the shared poller and the /live page. Call once from dashboard.app.configure(). Returns the poller.
+
+    `planner` (PlannerClient or its fixture fake) feeds the proposal banner; without it /live has no banner."""
     data = from_environment()
     holder = {'task': None}
 
@@ -477,11 +559,12 @@ def register():
     grafana = os.getenv('GRAFANA_PUBLIC_PATH', '/grafana/')
 
     @ui.page('/live')
-    async def live():
+    async def live(request: Request):
         ui.add_css(CSS)
+        ui.add_css(persona_ui.CSS)
         ui.query('body').classes('cr')
         ui.colors(primary='#94a3b8')
-        state = {'selected': None, 'pinned': False, 'message': '', 'requested': None, 'reduced': False, 'compact': False, 'tab': TAB_OPS, 'tx_detail': None, 'signatures': {}, 'rush_manual': False, 'rush_lock': None, 'log_tx_only': False}
+        state = {'selected': None, 'pinned': False, 'message': '', 'requested': None, 'reduced': False, 'compact': False, 'tab': TAB_OPS, 'tx_detail': None, 'signatures': {}, 'rush_manual': False, 'rush_lock': None, 'log_tx_only': False, 'sending': False, 'dock_enabled': True}
         charts_ = {}
 
         with ui.dialog().props('transition-duration=0 aria-label="Action causal audit"') as audit, ui.card().classes('cr-card w-full').style('max-width:680px;background:#18181b;color:#e4e4e7;border:1px solid #3f3f46'):
@@ -495,13 +578,23 @@ def register():
                 ui.icon('electric_bolt', size='28px', color='primary')
                 ui.label('GridBalance').classes('text-xl font-bold')
                 ui.label('LIVE GRID CONTROL ROOM').classes('muted').style('font-size:12px;letter-spacing:.1em')
-            with ui.row().classes('items-center gap-5'):
+            with ui.row().classes('items-center gap-4 no-wrap'):
                 connection = H('').classes('text-sm')
-                clock = ui.label('').classes('muted text-sm')
+                clock = ui.label('').classes('muted text-sm cr-clock')
+                persona_ui.live_nav()
+                ui.button(icon='qr_code_2', on_click=lambda: qr_dialog.open()).props('flat dense round color=info aria-label="Driver QR"').tooltip('QR code to the driver page')
                 ui.link('Grafana', grafana, new_tab=True)
                 ui.link('Operations console', '/operator')
+        with ui.dialog().props('transition-duration=0 aria-label="Driver page QR code"') as qr_dialog, ui.card().classes('cr-card items-center'):
+            persona_ui.qr_block(request, size=300)
+            ui.button('Close', on_click=qr_dialog.close).props('flat dense no-caps color=info')
 
         with ui.column().classes('cr-wrap'):
+            if planner is not None:
+                feed_planner = PlanFeed(planner, lambda s: on_plans(s))
+                persona_ui.proposal_banner(feed_planner)
+                plan_strip = ui.row().classes('cr-plan items-center gap-3').props('role=status aria-label="Agent plan active"')
+                plan_strip.set_visibility(False)
             with ui.element('div').classes('cr-kpis'):
                 kpis = {}
                 for key, title in KPI_ORDER:
@@ -622,13 +715,15 @@ def register():
             H('<span class="muted" style="font-size:12px;letter-spacing:.09em;text-transform:uppercase;font-weight:700">Chaos dock</span>')
             target = ui.select(list(DOCK_TARGETS), value=DOCK_TARGETS[2]).props('dense dark outlined options-dense aria-label="Rush transformer"').classes('w-28')
             target.on('update:model-value', lambda: state.update(rush_manual=True))      # only a person's choice stops the automatic target
-            ui.button(on_click=lambda: rush(target.value), icon='bolt'
-                      ).bind_text_from(target, 'value', backward=lambda v: f'6 PM EV rush ({v})').props('color=warning text-color=grey-10 dense no-caps').classes('font-semibold')
+            dock_buttons = [ui.button(on_click=lambda: rush(target.value), icon='bolt'
+                                      ).bind_text_from(target, 'value', backward=lambda v: f'6 PM EV rush ({v})').props('color=warning text-color=grey-10 dense no-caps').classes('font-semibold')]
             for label, path, body in DOCK:
                 button = ui.button(label, on_click=lambda p=path, b=body, l=label: send(p, b, l + ' for 30 s')).props('outline dense no-caps')
+                dock_buttons.append(button)
                 if body['kind'] == 'cloud_cover':
                     cloud_cover = button
                     cloud_cover.set_visibility(False)
+            cooldown = ui.label('').classes('cr-cool').props('role=status')
             message = ui.label('').classes('muted text-sm').props('aria-live=polite')
             dock_active = H('').classes('flex items-center gap-2 flex-wrap')
 
@@ -662,7 +757,7 @@ def register():
                 )
                 if rows_html:
                     H('<h3 style="margin-top:6px">Charger command outcomes</h3>'
-                      '<table class="cr-feed"><tr><th>Charger</th><th>Priority</th><th>Outcome</th><th>Rate change</th><th>Result UTC</th></tr>'
+                      '<table class="cr-feed"><tr><th>Charger</th><th>Priority</th><th>Outcome</th><th>Rate change</th><th>Result (PT)</th></tr>'
                       f'{rows_html}</table>')
                 else:
                     H('<div class="muted text-xs">Per-charger command history is retained while the charger holds its latest command from this action.</div>')
@@ -702,19 +797,71 @@ def register():
             if state['selected']:
                 await ensure(state['selected'])
 
+        def dock_tick():
+            """Disable the dock while a control is in flight or cooling down (shared by every tab) and count down."""
+            enabled, text = dock_state(state['sending'] or data.control_pending, data.cooldown())
+            if state['dock_enabled'] != enabled:
+                state['dock_enabled'] = enabled
+                for b in dock_buttons:
+                    b.set_enabled(enabled)
+            if cooldown.text != text:
+                cooldown.set_text(text)
+            dock_timer.active = not enabled
+
+        dock_timer = ui.timer(1.0, dock_tick, active=False)
+
         async def send(path, body, label, hint=''):
-            """Call a fleet control. Always answers on screen: the status line, plus a toast that is hard to miss."""
+            """Call a fleet control. Always answers on screen with this click's own outcome: the status line and a toast."""
+            if state['sending'] or data.control_pending or data.cooldown() > 0:
+                reason = 'another control is still being sent' if state['sending'] or data.control_pending else f'wait {math.ceil(data.cooldown())} s between controls'
+                message.set_text(f'Not sent: {reason}')
+                ui.notify(f'{label} not sent: {reason}', type='warning', position='bottom-right', group=False)
+                dock_tick()
+                return False
+            state['sending'] = True
+            dock_tick()
             try:
                 await data.control(path, body)
             except Exception as exc:
                 reason = explain(exc)
                 message.set_text(f'Not sent: {reason}')
-                ui.notify(reason, type='negative', position='bottom-right')
+                ui.notify(f'{label} not sent: {reason}', type='negative', position='bottom-right', group=False)
                 return False
+            finally:
+                state['sending'] = False
+                dock_tick()
             message.set_text(f'Sent: {label}.')
-            ui.notify(f'{label} accepted. {hint}'.strip(), type='positive', position='bottom-right')
+            ui.notify(f'{label} accepted. {hint}'.strip(), type='positive', position='bottom-right', group=False)
             refresh()
             return True
+
+        def on_plans(planner_state):
+            """Each planner state the banner reads: remember the plans (bands, charts, rush target) and redraw the strip."""
+            data.set_plans(planner_state)
+            plans = sorted((p for p in (data.active_plan(n) for n in data.plans) if p), key=lambda p: p['transformer'])
+            key = [(p['plan_id'], plan_text(p)) for p in plans[:3]]
+            if not changed(state['signatures'], 'plan_strip', (key, data.planner_available)):
+                return
+            plan_strip.clear()
+            plan_strip.set_visibility(bool(key))
+            with plan_strip:
+                ui.icon('smart_toy', size='18px').style('color:#38bdf8')
+                ui.label(f'Agent plan{"s" if len(key) > 1 else ""} active:').classes('font-bold')
+                for plan_id, text in key:
+                    ui.label(text)
+                    ui.button('Release', on_click=lambda i=plan_id: release(i)).props('dense no-caps color=light-blue-4 text-color=grey-10')
+                if data.planner_available is False:
+                    ui.label('(agent unreachable, last known)').classes('muted')
+                ui.link('Open agent →', '/agent')
+
+        async def release(plan_id):
+            reply = await planner.release(plan_id)
+            if reply.ok:
+                ui.notify('Plan released: the default 95 % limit applies again.', type='positive', position='bottom-right', group=False)
+            else:
+                ui.notify(f'Not released: {reply.error}', type='negative', position='bottom-right', group=False)
+            await feed_planner.state()
+            refresh()
 
         async def rush(tx):
             """6 PM EV rush: force an overload, then show that transformer so its response is visible."""
@@ -756,11 +903,13 @@ def register():
                 return
             data.select(name)
             t = data.tx.get(name, {})
-            tx_title.set_content(f'<h3 style="margin:0">{escape(name)} · {escape(str(t.get("band", "unknown")))} · {fmt(t.get("utilization"))} % of {fmt(t.get("capacity"))} kW</h3>')
+            tx_plan = data.active_plan(name)
+            tx_title.set_content(f'<h3 style="margin:0">{escape(name)} · {escape(str(t.get("band", "unknown")))} · {fmt(t.get("utilization"))} % of {fmt(t.get("capacity"))} kW'
+                                 + (f' · agent limit {fmt(tx_plan["critical"], 1)} %' if tx_plan else '') + '</h3>')
             breakdown = charts.fleet_load(list(data.tx_history.get(name, [])))
             detail_rows, source = data.history(name)
             tx_loading.set_content(history_note(source, name in data.loads, data.errors))
-            for key, option in (('tx_break', breakdown), ('tx_detail', charts.transformer_detail(detail_rows, data.actions, name, managed=data.loadable(name)))):
+            for key, option in (('tx_break', breakdown), ('tx_detail', charts.transformer_detail(detail_rows, data.actions, name, managed=data.loadable(name), plan=tx_plan))):
                 if changed(state['signatures'], key, option):
                     charts_[key].options.clear(); charts_[key].options.update(option); charts_[key].update()
             tx_middle.set_visibility(data.loadable(name))      # a monitor-only transformer cannot be throttled: no managed-vs-shadow chart
@@ -811,7 +960,7 @@ def register():
                 status, color = 'NO DATA', '#ff5d5d'
             connection.set_content(f'<span class="dot" style="background:{color}"></span>'
                                    f'{status} · {s["count"]} transformers · {fmt(sc.get("devices"))} devices')
-            clock.set_text(now.strftime('%Y-%m-%d %H:%M:%S UTC'))
+            clock.set_text(pt_clock(now))
             hist, pipe = list(data.fleet_history), list(data.pipeline_history)
 
             active_c, _ = partition_chargers(data.chargers)
@@ -843,7 +992,7 @@ def register():
             if lock and not (lock[0] == target.value and (busy(data.tx.get(lock[0], {})) or data.clock() - lock[1] < RUSH_HOLD)):
                 state['rush_lock'] = lock = None
             if not state['rush_manual'] and heroes and not lock:
-                target.set_value(rush_target(data.tx, current=target.value))
+                target.set_value(rush_target(heroes, data.plan_targets(), selected))
             data.select(selected)      # renew on every tick: an idle tab keeps its transformer's /loads polling alive
             if selected and state['requested'] != selected:
                 background_tasks.create(ensure(selected), name=f'loads-{selected}')
@@ -852,12 +1001,14 @@ def register():
                 charts_['topology'].options.clear(); charts_['topology'].options.update(topology); charts_['topology'].update()
             rows, source = data.history(selected)
             loading.set_content(history_note(source, selected in data.loads, data.errors))
-            detail = charts.transformer_detail(rows, data.actions, selected or '', compact=state['compact'], managed=data.loadable(selected))
+            plan = data.active_plan(selected)
+            detail = charts.transformer_detail(rows, data.actions, selected or '', compact=state['compact'], managed=data.loadable(selected), plan=plan)
             if changed(state['signatures'], 'detail', detail):
                 charts_['detail'].options.clear(); charts_['detail'].options.update(detail); charts_['detail'].update()
             pending = saga_action(data.actions, selected)
             tx_spared = charger_counts([c for c in active_c if c['tx'] == selected], data.actions)['Spared'] if active_c and selected else None
-            saga.set_content(saga_steps(pending, data.trigger_pct(pending) if pending else None, selected or '', spared=tx_spared))
+            pending_pct = data.trigger_pct(pending) if pending else None
+            saga.set_content(saga_steps(pending, pending_pct, selected or '', spared=tx_spared, limit=saga_limit(pending, pending_pct, plan)))
             all_link.set_text(f'View all {len(data.tx) or 25} transformers →')
             filter_tx = selected if state['log_tx_only'] and selected else None
             log_filter.set_text(f'{filter_tx} only' if filter_tx else 'All heroes')
@@ -877,6 +1028,7 @@ def register():
             behind.set_content('' if data.actions_freshness in (None, 'FRESH') else
                                f'<span class="cr-behind">feed {escape(str(data.actions_freshness).lower())}: projection behind</span>')
             dock_active.set_content(dock_countdowns(data.fleet_status))
+            dock_tick()                    # another tab's control also starts this tab's cooldown
             if state['tab'] == TAB_TX:
                 refresh_transformers()
             elif state['tab'] == TAB_DEV:
@@ -923,3 +1075,4 @@ def register():
             pass
         ui.timer(3.0, refresh)
         ui.timer(.2, refresh, once=True)
+    return data

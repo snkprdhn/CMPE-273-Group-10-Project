@@ -9,6 +9,7 @@ History is kept in memory for three hours at five-second resolution and backfill
 Prometheus at start, so a restarted pod does not show an empty chart.
 """
 import asyncio
+import math
 from collections import deque
 from datetime import datetime, timezone
 import os
@@ -43,6 +44,9 @@ CONTROL_TIMEOUT = 2.0         # bounds GET /status against the fleet control por
 TRIGGER_KEEP = 4000           # trigger-window utilizations remembered for the decision log
 TRIGGER_LOOKUP = 12           # newest actions whose trigger window is looked up
 TRIGGER_TRIES = 3             # polls spent looking for one action's trigger window
+CONTROL_GAP = 8               # seconds between two fleet control calls (shared by every tab)
+NAMEPLATE = dict(warning_pct=80.0, critical_pct=95.0)   # Action's default thresholds, % of nameplate capacity
+PLANS_TTL = 60                # planner plans are trusted this long after a tab last read the planner state
 
 # The projection service re-exports the same business gauges and keeps them for about 140 s, so a plain `max by`
 # would read its stale copy instead of the live Flink value. Both selectors below drop the projection series.
@@ -151,6 +155,42 @@ def band(utilization, warning=80, critical=95):
     return 'critical' if utilization >= critical else 'warning' if utilization >= warning else 'normal'
 
 
+def _pct(value):
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value <= 100 else None
+
+
+def active_plans(plans, now):
+    """transformer -> the ACTIVE agent plan in force at `now`, as dict(plan_id, transformer, warning, critical,
+    valid_from, valid_until (epoch s or None), trigger). Plans in other or unknown states, past their end, or with
+    thresholds Action would refuse (critical above 95 %, warning not below critical) are left out."""
+    found = {}
+    for p in plans or []:
+        if not isinstance(p, dict) or p.get('status') != 'ACTIVE' or not isinstance(p.get('transformer_id'), str):
+            continue
+        limits = p.get('thresholds') if isinstance(p.get('thresholds'), dict) else {}
+        critical, warning = _pct(limits.get('critical_pct')), _pct(limits.get('warning_pct'))
+        if critical is None or critical > NAMEPLATE['critical_pct']:
+            continue
+        if warning is None or warning >= critical:
+            warning = round(critical * NAMEPLATE['warning_pct'] / NAMEPLATE['critical_pct'], 1)
+        start, end = epoch(p.get('valid_from')), epoch(p.get('valid_until'))
+        if end is not None and now >= end:
+            continue
+        plan = dict(plan_id=str(p.get('plan_id', '')), transformer=p['transformer_id'], warning=warning, critical=critical,
+                    valid_from=start, valid_until=end, trigger=str(p.get('trigger') or ''))
+        old = found.get(plan['transformer'])
+        if old is None or (start or 0) > (old['valid_from'] or 0):
+            found[plan['transformer']] = plan
+    return found
+
+
+def proposed_transformers(plans):
+    """Transformers with a PROPOSED plan, newest proposal first."""
+    rows = sorted((p for p in plans or [] if isinstance(p, dict) and p.get('status') == 'PROPOSED' and isinstance(p.get('transformer_id'), str)),
+                  key=lambda p: str(p.get('created_at') or ''), reverse=True)
+    return list(dict.fromkeys(p['transformer_id'] for p in rows))
+
+
 def charger_row(view):
     """One DeviceView of /devices as a flat dict, or None when it is malformed."""
     try:
@@ -257,7 +297,12 @@ class FleetData:
         self.fleet_status = {}                              # live chaos & overload countdowns from fleet /status
         self.updated = 0.0
         self.errors = {}
-        self.last_injection = 0.0
+        self.last_injection = -1e9
+        self.control_pending = False
+        self.plans = {}                                     # transformer -> ACTIVE agent plan (see active_plans)
+        self.proposed = []                                  # transformers with a PROPOSED agent plan, newest first
+        self.plans_seen_at = None                           # last time a tab read the planner state
+        self.planner_available = None
         self.stopped = False
 
     async def query(self, promql):
@@ -352,7 +397,7 @@ class FleetData:
                 net=net, capacity=capacity, utilization=utilization, ev=columns['ev'].get(name, 0.0),
                 meter=columns['meter'].get(name, 0.0), solar=columns['solar'].get(name, 0.0),
                 good=columns['good'].get(name), estimated=columns['estimated'].get(name, 0), missing=columns['missing'].get(name, 0),
-                late=columns['late'].get(name, 0), incident=bool(columns['incident'].get(name, 0)), managed=name in columns['incident'], band=band(utilization))
+                late=columns['late'].get(name, 0), incident=bool(columns['incident'].get(name, 0)), managed=name in columns['incident'], band=band(utilization, *self.limits(name)))
             if utilization is not None:
                 history = self.util_history.setdefault(name, deque(maxlen=KEEP))
                 if not history or now - history[-1][0] >= STEP - .5:
@@ -666,19 +711,68 @@ class FleetData:
             ticks += 1
             await asyncio.sleep(2.5)
 
+    def cooldown(self):
+        """Seconds until the next fleet control call is allowed (0 when it is allowed now)."""
+        return max(0.0, CONTROL_GAP - (self.clock() - self.last_injection))
+
     async def control(self, path, body):
-        """Fleet control call. Rate limited here so a public page cannot flood the simulator."""
+        """Fleet control call. Rate limited here so a public page cannot flood the simulator; one call at a time."""
         if not self.fleet or not self.fleet_token:
             raise RuntimeError('fleet control is not configured')
-        if self.clock() - self.last_injection < 8:
-            raise RuntimeError('wait a few seconds between controls')
+        if self.control_pending:
+            raise RuntimeError('another control is still being sent')
+        wait = self.cooldown()
+        if wait > 0:
+            raise RuntimeError(f'wait {math.ceil(wait)} s between controls')
         self.last_injection = self.clock()
-        response = await self.http.post(self.fleet + path, json=body, headers={'Authorization': 'Bearer ' + self.fleet_token})
-        response.raise_for_status()
-        status = response.json()
+        self.control_pending = True
+        try:
+            response = await self.http.post(self.fleet + path, json=body, headers={'Authorization': 'Bearer ' + self.fleet_token})
+            response.raise_for_status()
+            status = response.json()
+        finally:
+            self.control_pending = False
         if isinstance(status, dict) and ('active' in status or 'overloads' in status):
             self.fleet_status = status
         return status
+
+    # ---- agent plans (fed by the planner state each /live tab already reads for its proposal banner) -------------
+
+    def set_plans(self, state):
+        """Remember the ACTIVE and PROPOSED plans of one planner State and re-band the transformers at once.
+
+        An unavailable planner keeps the last known plans (Action still enforces them) until they end."""
+        now = self.clock()
+        self.plans_seen_at = now
+        available = isinstance(state, dict) and state.get('available') is not False and isinstance(state.get('plans'), list)
+        self.planner_available = available
+        if available:
+            self.plans = active_plans(state['plans'], now)
+            self.proposed = proposed_transformers(state['plans'])
+        for name, t in self.tx.items():
+            t['band'] = band(t.get('utilization'), *self.limits(name))
+
+    def active_plan(self, tx):
+        """The ACTIVE agent plan of `tx` in force now, or None (also when no tab has read the planner recently)."""
+        if tx is None or self.plans_seen_at is None or self.clock() - self.plans_seen_at > PLANS_TTL:
+            return None
+        plan = self.plans.get(tx)
+        if plan is None or plan['valid_until'] is not None and self.clock() >= plan['valid_until']:
+            return None
+        return plan
+
+    def limits(self, tx):
+        """(warning %, critical %) in force for `tx`: the agent plan's, else Action's defaults."""
+        plan = self.active_plan(tx)
+        return (plan['warning'], plan['critical']) if plan else (NAMEPLATE['warning_pct'], NAMEPLATE['critical_pct'])
+
+    def plan_targets(self):
+        """Transformers with an agent plan: ACTIVE ones (newest first), then PROPOSED ones."""
+        fresh = self.plans_seen_at is not None and self.clock() - self.plans_seen_at <= PLANS_TTL
+        if not fresh:
+            return []
+        active = sorted((p for p in self.plans.values() if self.active_plan(p['transformer'])), key=lambda p: -(p['valid_from'] or 0))
+        return list(dict.fromkeys([p['transformer'] for p in active] + list(self.proposed)))
 
     def age(self):
         return None if not self.updated else max(0.0, self.clock() - self.updated)

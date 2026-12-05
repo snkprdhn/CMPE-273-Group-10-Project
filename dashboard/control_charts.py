@@ -9,6 +9,14 @@ PALETTE = dict(bg='#18181b', line='#3f3f46', text='#e4e4e7', muted='#a1a1aa', cy
 AXIS = dict(axisLine=dict(lineStyle=dict(color=PALETTE['line'])), axisLabel=dict(color=PALETTE['muted']),
             splitLine=dict(lineStyle=dict(color=PALETTE['grid'])))
 WINDOW = 30 * 60   # seconds shown by the line charts
+ZONE = 'America/Los_Angeles'
+# Browser-side formatters (NiceGUI turns ':formatter' strings into functions). Times read in Pacific time, HH:MM on the
+# axis at every tick, so a day boundary never shows a bare bold day number; the pointer and tooltip add seconds and "PT".
+PT_FORMAT = ("(() => {{ const f = new Intl.DateTimeFormat('en-GB', {{timeZone: '" + ZONE + "', hour: '2-digit', minute: '2-digit'{extra}, hourCycle: 'h23'}});"
+             " return (v) => f.format(new Date(typeof v === 'object' && v !== null ? v.value : v)){suffix}; }})()")
+AXIS_TIME_JS = PT_FORMAT.format(extra='', suffix='')
+POINTER_TIME_JS = PT_FORMAT.format(extra=", second: '2-digit'", suffix=" + ' PT'")
+NAMEPLATE_PCT = 95.0
 
 
 def recent(rows, seconds=WINDOW, now=None):
@@ -31,7 +39,9 @@ def base(title=None):
 
 
 def time_axis():
-    return dict(AXIS, type='time', axisLabel=dict(color=PALETTE['muted'], hideOverlap=True))
+    # minInterval: labels are HH:MM, so ticks closer than a minute would repeat the same label
+    return dict(AXIS, type='time', minInterval=60_000, axisLabel={'color': PALETTE['muted'], 'hideOverlap': True, ':formatter': AXIS_TIME_JS},
+                axisPointer=dict(label={':formatter': POINTER_TIME_JS}))
 
 
 def fleet_load(history, unmanaged=None):
@@ -127,10 +137,11 @@ def topology(transformers, throttled=None, selected=None, motion=True, actions=N
     for key, text in headings:
         nodes.append(dict(name=f'heading {text}', value=[STAGE_X[key], 103, None], symbolSize=0, silent=True,
                           label=dict(show=True, color=PALETTE['muted'], fontSize=9, fontWeight='bold', formatter=text), tooltip=dict(show=False)))
-    nodes.append(dict(name='Grid + Solar', value=source + [None if total is None else round(total, 1)], symbolSize=[176, height + 8], symbol='roundRect',
+    # two short lines so the longest label ("Solar 0 kW (no output)") stays inside its pill
+    nodes.append(dict(name='Grid + Solar', value=source + [None if total is None else round(total, 1)], symbolSize=[176, height + 12], symbol='roundRect',
                       itemStyle=dict(color=PALETTE['sky'], borderColor='#e4e4e7', borderWidth=2),
-                      label=dict(show=True, color='#09090b', fontWeight='bold', fontSize=11,
-                                 formatter=('Grid – ' if total is None else f'Grid {total:.0f}% ') + f'· Solar {solar:,.0f} kW' + (' (no output)' if solar < .5 else '')),
+                      label=dict(show=True, color='#09090b', fontWeight='bold', fontSize=10, lineHeight=12, width=166, overflow='truncate',
+                                 formatter=('Grid –' if total is None else f'Grid {total:.0f}%') + f'\nSolar {solar:,.0f} kW' + (' (no output)' if solar < .5 else '')),
                       tooltip=dict(formatter='Substation load and fleet solar generation')))
     for i, name in enumerate(shown):
         t = transformers[name]
@@ -189,10 +200,48 @@ def topology(transformers, throttled=None, selected=None, motion=True, actions=N
                 dict(type='effectScatter', z=4, rippleEffect=dict(scale=1.7, brushType='stroke', period=3), data=pulses)])
 
 
-def transformer_detail(rows, actions, name, compact=False, managed=True):
+def limit_lines(capacity, start, end, plan=None):
+    """markLine entries for the critical limit, in kW.
+
+    Without a plan: one line at 95 % of nameplate ("critical 95%"). With an ACTIVE agent plan (dict with `critical` %
+    and `valid_from` epoch s or None): a step, 95 % until the plan started and the plan's limit from then on
+    ("agent limit 80.8 %"). `start`/`end` are the visible time range in epoch seconds.
+    """
+    if not capacity:
+        return []
+    red, blue = PALETTE['red'], PALETTE['sky']
+    nameplate = round(capacity * NAMEPLATE_PCT / 100, 1)
+    if not plan or plan.get('critical') is None:
+        return [dict(yAxis=nameplate, lineStyle=dict(color=red, type='dotted'),
+                     label=dict(formatter='critical 95%', color=red, position='insideStartTop'))]
+    pct = plan['critical']
+    limit = round(capacity * pct / 100, 1)
+    agent = f'agent limit {pct:.1f} %'
+    if start is None or end is None or end <= start:
+        return [dict(yAxis=limit, lineStyle=dict(color=blue, type='dotted'), label=dict(formatter=agent, color=blue, position='insideStartTop'))]
+    at = plan.get('valid_from')
+    at = start if at is None else min(max(at, start), end)
+    lines = []
+    def segment(a, b, color, label=None, position='insideStartTop'):
+        return [dict(coord=[ms(a[0]), a[1]], lineStyle=dict(color=color, type='dotted', width=1.5),
+                     label=dict(show=bool(label), formatter=label or '', color=color, position=position)),
+                dict(coord=[ms(b[0]), b[1]])]
+    if at > start:
+        lines.append(segment((start, nameplate), (at, nameplate), red, 'critical 95%'))
+        lines.append(segment((at, nameplate), (at, limit), blue))
+    # The plan is in force now: draw at least a minute of it, even before the next sample arrives (never past its end).
+    until = plan.get('valid_until')
+    stop = max(end, at + 60) if until is None else max(min(max(end, at + 60), until), end)
+    if at < stop:
+        lines.append(segment((at, limit), (stop, limit), blue, agent, 'insideEndTop'))
+    return lines
+
+
+def transformer_detail(rows, actions, name, compact=False, managed=True, plan=None):
     """Managed load against the shadow (what the load would be without throttling), in kW.
 
-    rows are (time, managed kW, shadow kW or None, capacity kW or None). The critical line is 95 % of capacity.
+    rows are (time, managed kW, shadow kW or None, capacity kW or None). The critical line is 95 % of capacity, or a
+    step down to the agent's limit from the moment an ACTIVE `plan` (see fleet_data.active_plans) took effect.
     """
     rows = recent(rows)
     option = base(name)
@@ -214,8 +263,7 @@ def transformer_detail(rows, actions, name, compact=False, managed=True):
                               label=dict(formatter=short[action['status']], color=colors[action['status']], fontSize=10,
                                          position='end', offset=[0, -14 * (len(marks) % 2)])))
     capacity = next((r[3] for r in reversed(rows) if r[3]), None)
-    critical = [dict(yAxis=round(capacity * .95, 1), lineStyle=dict(color=PALETTE['red'], type='dotted'),
-                     label=dict(formatter='critical 95%', color=PALETTE['red'], position='insideStartTop'))] if capacity else []
+    critical = limit_lines(capacity, rows[0][0] if rows else None, rows[-1][0] if rows else None, plan)
     option.update(xAxis=time_axis(), yAxis=dict(type='value', min=0, **AXIS),
         series=[dict(name='Managed load' if managed else 'Load', type='line', showSymbol=False, itemStyle=dict(color=PALETTE['text']), lineStyle=dict(width=2.5),
                      areaStyle=dict(opacity=.08), data=[[ms(r[0]), round(r[1], 1)] for r in rows],

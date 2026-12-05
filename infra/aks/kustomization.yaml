@@ -1,6 +1,6 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
-resources: [../hosted, edge.yaml, benchmark-policies.yaml, fleet.yaml]
+resources: [../hosted, edge.yaml, benchmark-policies.yaml, fleet.yaml, planner.yaml]
 patches:
   # ── Storage: use AKS Standard SSD for Kafka and checkpoint PVCs ──────────────
   - target: {kind: KafkaNodePool, name: brokers}
@@ -111,6 +111,19 @@ patches:
       - op: add
         path: /spec/template/spec/containers/0/env/-
         value: {name: COPILOT_URL, value: ""}
+      # Planner agent API (server-side token; browsers never see it) and the public driver page for the QR code.
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: PLANNER_URL, value: "http://planner:8090"}
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: PLANNER_TOKEN
+          valueFrom:
+            secretKeyRef: {name: planner-runtime, key: PLANNER_TOKEN, optional: true}
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: DRIVER_PUBLIC_URL, value: "https://smart-grid-ev-review-9e9.denmarkeast.cloudapp.azure.com/driver"}
 
   # ── Flink: keyed by transformer, bounded state, two subtasks on the dedicated node ─────────
   # JobManager and TaskManager share the Flink node (taint grid-role=flink): the ReadWriteOnce

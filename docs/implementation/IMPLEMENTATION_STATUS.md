@@ -2,29 +2,67 @@
 
 The system runs on the AKS review cluster (`smart-grid-aks-review`, namespace `platform`). Read the [master guide](../MASTER_GUIDE.md) for the architecture, operations and the demo script. Earlier per-milestone logs were condensed in this file. The full history is in Git (`git log -- docs/implementation/IMPLEMENTATION_STATUS.md`) and privately in `.tools/backup/`.
 
-## Current milestone: repository cleanup
+## Current milestone: product personas and planner agent (built locally, not deployed)
 
-Removed tooling, tests and documents that existed only for one-off rehearsals, load experiments or a finished plan. Application code and deployed behavior are unchanged.
+Design: [product direction](../design/PRODUCT_DIRECTION.md). AGENTS.md now allows small authored JS/CSS in NiceGUI, makes AKS the
+hosted target after small local testing, and allows Open-Meteo and OpenRouter calls with timeouts, budgets and fallbacks.
+The cleanup milestone is committed as `77e9f4f`.
 
-| Removed | Why |
+| Area | Change |
 |---|---|
-| `tools/delivery.py`, `delivery_backup.py`, `delivery_browser.py` and `make local-acceptance` | One-shot local acceptance orchestrator and PostgreSQL export/restore drill. `make kind-smoke` still runs the seeded closed loop. |
-| `tools/load_test.py`, `load_http.py`, `load_identity.py`, `load_preflight.py`, `requirements-load.txt`, their tests and `docs/testing/LOAD_TEST_REPORT.md` | Local HTTP load experiment. The measured AKS numbers stay in the master guide. |
-| `tools/backend_scale.py`, `tools/integration_setup.py`, `tests/aggregation/scale.py`, `infra/compose/aggregation-scale.yaml` and their tests | Scale probes for measurements already recorded. |
-| `tools.aks_review verify` and `recover` | Depended on the acceptance orchestrator. Use `tools.demo_check` on the hosted cluster. `publish`, `install` and `deploy` are unchanged. |
-| `docs/implementation/DEMO_UI_PLAN.md` | Completed task plan. |
+| Contracts | Additive `grid.plan.v1` (`Plan`, `PlanPayload`) with domain rules: thresholds only lower (critical ≤ 95), window ≤ 6 h, derived event ID. The compatibility gate now accepts new definitions and topics but still requires review for new tool definitions. |
+| Action | Consumes `grid.plan.v1` through the inbox: approved plans lower warning/critical/recovery with a new policy version; release or expiry restores defaults. Telemetry `priority` 100 (Boost, van at risk) is never selected for a new throttle; restores ignore that rule. |
+| Devices | Driver sessions on tx-001/002/003/005 and the SJ Logistics depot (14 vans) on tx-004: charge level, ready-by/departure, Boost (2 per transformer), van protection (3 per depot). Control-port `GET /sessions`, `POST /boost`, `POST /ready_by`. Demand model unchanged. |
+| Planner (new, `planner/`) | 15 s loop: Prometheus loads, Open-Meteo weather (cache, climatology fallback, heat-wave scenario), IEEE C57.91 rating factor and aging, WEATHER and PATTERN plans, approve by default with Auto toggle, Kafka publish, 10-minute verification, OpenRouter explanations and Ask (Gemini 2.5 Flash Lite, Granite fallback, 500 calls/day, template fallback). |
+| Dashboard | New `/agent`, `/fleet`, `/driver` (desktop layout), `/impact`; `/live` gets page links, proposal banner and driver QR. Fixture fakes for planner and fleet. |
+| Infra | KafkaTopic `plan`, `infra/aks/planner.yaml` (Deployment, Service, NetworkPolicies), UI env, `planner` image layer from the API base, rollout notes in the AKS runbook. |
 
-### Executed verification
+### Executed verification (2026-12-04)
 
 | Command | Result |
 |---|---|
-| `make contracts` | 214 passed, compatibility gate passed |
-| `.tools/contracts-venv/bin/python -m pytest -q tests/test_kind_local.py tests/test_delivery.py` | 11 passed |
-| `.venv/bin/python -m pytest -q tests/test_preparation_docs.py` | 5 passed (repository-relative links resolve) |
-| `make delivery-render` and `kubectl kustomize infra/aks` | PASS |
-| Import `tools.kind_local`, `kind_smoke`, `delivery_checks`, `delivery_images`, `aks_review` in the contracts and projection venvs | Pass |
+| `make contracts BASE_REF=HEAD` | 223 passed, compatibility gate passed |
+| `ACTION_TEST_DSN=postgresql://control:control_disposable@127.0.0.1:15432/local_dev_control make action-test` (after `make infra-up`) | 138 passed, 3 skipped |
+| `make devices-test` | 45 passed |
+| `make planner-test` | 91 passed |
+| `make dashboard-test` | 166 passed; persona page tests rerun after the desktop driver layout: 35 passed |
+| `make delivery-render`, `kubectl kustomize infra/aks` | PASS |
+| `tests/test_kind_local.py tests/test_delivery.py`, `tests/test_preparation_docs.py` | 11 passed, 5 passed |
+| `make planner-dev` + curl, one real Open-Meteo call, one real OpenRouter call | State served; 14.3 °C San Jose; explanation in 1.0 s |
+| Planner Prometheus queries against AKS Prometheus (read-only port-forward) | Empty: Flink is down on AKS (see below), so no load series exist |
+| `.venv/bin/python tools/plan_e2e.py` (local Compose Kafka/PostgreSQL only) | PASS: `KafkaPublisher` → `local-dev.grid.plan.v1` (key `tx-003`, read_committed read-back, contract-valid); `Control.operating_plan` on the consumed records: v2 68/80.75/63.75, 85% load throttles only after approval, redelivery `DUPLICATE`, release v3 defaults; real `action.worker` on throwaway topics with a loopback Lease stub did the same and committed offsets; `python -m planner` live mode with Prometheus down served State and 404s and shut down gracefully |
 
-Not run: the component suites (`make action-test`, `projection-test`, `dashboard-test`, `devices-live`), because no application code changed, and a kind or AKS run.
+Not run: image builds, any AKS rollout. The worker check uses a loopback in-memory Lease API (`LEASE_API_URL`), not Kubernetes.
+With Prometheus down, State has no source-health field: transformers show null utilization and risk `OK`.
+
+### Demo polish (2026-12-04, after QA)
+
+A fixture-mode QA pass (`.tools/qa/REPORT.md`) found 4 P0 and 18 P1 issues; all P0 and most P1 are fixed:
+`/live` shows the active agent plan and draws the agent limit as a step, all pages use Pacific time, the chaos dock has a
+cooldown, `/agent` pins "Needs your decision" at the top and has a watch list and a Shift report (`POST /api/report`),
+risk adds `PROTECTED` and `UNKNOWN`, the planner reports `sources` health, Release snoozes re-proposals, on-time uses the
+full-rate projection (`at_risk` added), `/impact` fits one screen with monotonic aging hours. New `/home` landing page
+with 7 runnable use cases (heat-wave evening, 6 PM rush, depot crunch, driver Boost, cloudy afternoon, messy data, shift
+handover), one at a time, trackers driven by real state.
+
+| Command | Result |
+|---|---|
+| `make planner-test` / `make devices-test` | 112 passed / 47 passed |
+| `pytest tests/dashboard/test_personas.py tests/dashboard/test_persona_pages.py` | 38 passed (after one fix-and-rerun) |
+| `pytest tests/dashboard/test_home.py tests/dashboard/test_live_plans.py tests/dashboard/test_control_room.py` | 109 passed |
+| `.venv/bin/python tools/plan_e2e.py` (local Compose) | PASS: planner → Kafka → Action, including the real worker against a loopback Lease stand-in |
+
+Not rerun after the last edits: the full `make dashboard-test` suite (`test_live.py`, `test_grid_view.py`, browser tests).
+
+### AKS state found on 2026-12-04 (not fixed)
+
+`FlinkDeployment/aggregation` is `FAILED` since about 2026-12-03 22:40 UTC: `TimeoutException ... awaiting InitProducerId`
+after 1,000 restarts. The broker has restarted 265 times (`OutOfMemoryError: Java heap space`, 768m heap, 1536Mi limit).
+Without Flink there are no load windows, so `/live` shows no loads and no actions complete. A diagnostic
+`kafka-transactions.sh` exec on 2026-12-04 23:33 UTC added memory pressure and caused one extra broker restart (265th);
+it recovered in under a minute. Unverified hypothesis: transactional producer state from the Flink sink grows the broker
+heap until OOM. Fix options need approval: lower `transactional.id.expiration.ms` / `producer.id.expiration.ms`, or
+raise the heap, then restart the Flink job.
 
 ## Deployed on AKS (last recorded rollout, 2026-11-28)
 
@@ -74,4 +112,4 @@ A `postgres-0` restart left slot `integration_kind` with `wal_status = lost`, so
 
 ## Next
 
-Decide the product direction (driver page, forecast-driven planner agent, Instana) before adding features. Before any further AKS rollout, confirm that the review cluster and budget are still active.
+Fix the AKS broker OOM and restart Flink, then roll out the new images (topic first, then action, fleet, planner, ui) by digest per the runbook and walk the demo story. Later: Instana, three brokers, scale testing, mobile layout.

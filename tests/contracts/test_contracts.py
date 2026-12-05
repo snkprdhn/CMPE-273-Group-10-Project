@@ -43,7 +43,7 @@ def test_golden(case):
 
 def test_every_definition_has_an_example_and_all_topics_are_covered():
     assert set(BY) == set(c.BUNDLE['$defs'])
-    assert len(c.BUNDLE['x-events']) == 8
+    assert len(c.BUNDLE['x-events']) == 9
     assert {v['schema'] for v in VALID} >= set(c.BUNDLE['x-events'].values())
 
 
@@ -76,6 +76,14 @@ def test_incompatible_json_detected(mutation):
     elif mutation=='unit': new['$defs']['LoadPayload']['properties']['net_load_kw']['x-unit']='W'
     elif mutation=='authorization':new['$defs']['get_transformer_snapshotArguments']['additionalProperties']=True
     with pytest.raises(ValueError):c.compatible(old,new)
+
+
+def test_new_event_definition_is_additive_but_new_tools_need_review():
+    old=deepcopy(c.BUNDLE);new=deepcopy(old)
+    del old['$defs']['Plan'];del old['$defs']['PlanPayload'];del old['x-events']['grid.plan.v1']
+    c.compatible(old,new)
+    tool=deepcopy(c.BUNDLE);tool['$defs']['delete_deviceArguments']={'type':'object'}
+    with pytest.raises(ValueError,match='REVIEW_REQUIRED'):c.compatible(c.BUNDLE,tool)
 
 
 def test_optional_event_addition_and_comments_are_compatible():

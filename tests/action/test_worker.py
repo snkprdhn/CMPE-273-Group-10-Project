@@ -223,7 +223,8 @@ def test_malformed_telemetry_is_skipped_and_offset_stored(monkeypatch):
     assert calls[0] == 'store' and calls[-2:] == ['revoke', 'close']
 
 
-@pytest.mark.parametrize('topic,key', [('local-delivery.grid.telemetry.v1', b'tx-009'), ('local-delivery.grid.transformer-load.v1', b'tx-010')])
+@pytest.mark.parametrize('topic,key', [('local-delivery.grid.telemetry.v1', b'tx-009'), ('local-delivery.grid.transformer-load.v1', b'tx-010'),
+                                       ('local-delivery.grid.plan.v1', b'tx-011')])
 def test_records_of_uncontrolled_transformers_are_skipped_without_decoding(monkeypatch, topic, key):
     calls = setup_worker(monkeypatch)
     monkeypatch.setenv('CONTROL_TRANSFORMERS', 'tx-001,tx-002')
@@ -349,3 +350,56 @@ def test_worker_runs_bounded_prune_and_rejects_invalid_interval(monkeypatch):
     monkeypatch.setattr(worker, 'Control', Control)
     worker.main()
     assert calls.count('prune') == 2
+
+
+@pytest.mark.parametrize('outcome,survives', [('APPLIED', True), ('EVENT_ID_REUSED', True),
+                                              ('SAGA_VERSION', False), ('malformed', False)])
+def test_plan_records_route_to_operating_plan_and_fail_closed(monkeypatch, outcome, survives):
+    from action.control import Conflict
+    calls = setup_worker(monkeypatch)
+    subscribed, handled = [], []
+
+    class Message:
+        def error(self): return None
+        def value(self): return b'{not json' if outcome == 'malformed' else b'{"event_id": "p", "payload": {}}'
+        def key(self): return b'tx-001'
+        def topic(self): return 'local-delivery.grid.plan.v1'
+        def headers(self): return None
+
+    class Consumer:
+        def __init__(self, config):
+            self.sent = False
+        def subscribe(self, topics): subscribed.extend(topics)
+        def poll(self, timeout):
+            if not self.sent:
+                self.sent = True
+                return Message()
+            stopped.set()
+            return None
+        def store_offsets(self, message): calls.append('store')
+        def commit(self, **kwargs): calls.append('commit')
+        def close(self): calls.append('close')
+
+    class Control:
+        def __init__(self, *args, **kwargs): pass
+        def reconcile(self, now): pass
+        def tick(self, now): pass
+        def load(self, event, key, now): raise AssertionError('plan routed to load')
+        def result(self, event, key, now): raise AssertionError('plan routed to result')
+        def operating_plan(self, event, key, now):
+            handled.append((event['event_id'], key))
+            if outcome != 'APPLIED':
+                raise Conflict(outcome)
+            return outcome
+
+    monkeypatch.setattr(worker, 'Consumer', Consumer)
+    monkeypatch.setattr(worker, 'Control', Control)
+    stopped = worker.threading.Event()
+    if survives:
+        worker.main()
+        assert handled == [('p', 'tx-001')] and calls[0] == 'store'
+    else:
+        with pytest.raises((Conflict, ValueError)):
+            worker.main()
+        assert 'store' not in calls
+    assert 'local-delivery.grid.plan.v1' in subscribed

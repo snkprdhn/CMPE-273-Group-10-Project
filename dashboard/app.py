@@ -206,12 +206,35 @@ def configure(fixture=False, api_url=None):
 
     # The control room is the landing page of the hosted demo. Locally and in tests '/' stays the console.
     live_home = os.getenv('DASHBOARD_HOME') == 'live'
-    from dashboard import control_room
-    control_room.register()
+    from dashboard import agent_page, control_room, driver_page, fleet_page, home_page, impact_page
+    from dashboard.persona_ui import STATIC_DIR, STATIC_URL
+    if fixture:
+        # Fixture mode: in-process fakes with the documented shapes, no network.
+        from dashboard.fakes import FakePlanner, FakeSessions
+        planner, sessions = FakePlanner(), FakeSessions()
+
+        @app.post('/fixture-personas/reset')
+        async def reset_personas():
+            planner.reset()
+            sessions.reset()
+            return {'ok': True}
+    else:
+        from dashboard.planner_client import PlannerClient
+        from dashboard.sessions_client import SessionsClient
+        planner, sessions = PlannerClient(), SessionsClient()
+        app.on_shutdown(planner.close)
+        app.on_shutdown(sessions.close)
+    app.add_static_files(STATIC_URL, STATIC_DIR)
+    fleet_data = control_room.register(planner)
+    agent_page.register(planner)
+    fleet_page.register(sessions)
+    driver_page.register(sessions)
+    impact_page.register(fleet_data, planner, sessions)
+    home_page.register(planner, sessions, fleet_data)
     if live_home:
         @app.get('/')
         async def home():
-            return RedirectResponse('/live')
+            return RedirectResponse('/home')
 
     @ui.page('/operator')
     @ui.page('/console')

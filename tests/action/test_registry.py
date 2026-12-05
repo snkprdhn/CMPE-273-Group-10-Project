@@ -144,6 +144,21 @@ def test_observation_order_validation_invalidation_and_zero_restore(adapter):
     assert 'telemetry' not in adapter.snapshots('tx-fixture', now, 1)[0]
 
 
+def test_session_priority_and_departure_reach_selection(adapter):
+    snaps, now, _ = inputs()
+    departure = stamp(now + timedelta(hours=1))
+    protected = report(snaps[0]['device'], now)
+    protected['payload'].update(priority=100, departure_time=departure)
+    adapter.observe(protected, 'tx-fixture', now)
+    adapter.observe(report(snaps[1]['device'], now), 'tx-fixture', now)
+    wire(adapter, [page([s['device'] for s in snaps], now)])
+    values = adapter.snapshots('tx-fixture', now, 1)
+    assert values[0]['telemetry']['priority'] == 100 and values[0]['telemetry']['departure_time'] == departure
+    assert 'priority' not in values[1]['telemetry'] and 'departure_time' not in values[1]['telemetry']
+    assert [d['device_id'] for d in candidates(values, 'tx-fixture', now)] == ['ev-1']
+    assert [d['device_id'] for d in candidates(values, 'tx-fixture', now, restoring=True)] == ['ev-1', 'ev-0']
+
+
 class RpcFailure(grpc.RpcError):
     def __init__(self, code):
         self.status = code

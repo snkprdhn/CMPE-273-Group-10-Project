@@ -83,6 +83,11 @@ def validate(name, value, *, key=None):
         if name == 'Command':
             if timestamp(p['expires_at']) <= timestamp(p['issued_at']):
                 fail('COMMAND_TIME')
+        if name == 'Plan':
+            if value['correlation_id'] != p['plan_id']:
+                fail('PLAN_CORRELATION')
+            if value['event_id'] != str(uuid5(NAMESPACE_URL, f"smart-grid/v1/plan-event/{p['plan_id']}/{value['event_type']}")):
+                fail('PLAN_EVENT_ID')
         if name == 'Load':
             validate_load(p)
             if value['event_id'] != load_id(p['window_id'], p['revision']):
@@ -100,6 +105,8 @@ def validate(name, value, *, key=None):
                 fail('WINDOW_ID')
     if name == 'LoadPayload':
         validate_load(value)
+    if name == 'PlanPayload' or name == 'Plan':
+        validate_plan(value.get('payload', value) if name == 'Plan' else value)
     if name == 'Policy' or name == 'PolicyWrite':
         p = value.get('policy', value)
         if not p['recovery_pct'] < p['warning_pct'] < p['critical_pct']:
@@ -147,6 +154,15 @@ def validate_load(p):
         fail('UTILIZATION')
     if p['completeness'] != completeness(p, valid_capacity, 'OLD_RESULT' in p['quality_flags']):
         fail('COMPLETENESS')
+
+
+def validate_plan(p):
+    """Plans may only make control more conservative and must expire within six hours."""
+    if not p['recovery_pct'] < p['warning_pct'] < p['critical_pct'] <= 95:
+        fail('PLAN_THRESHOLDS')
+    span = timestamp(p['valid_until']) - timestamp(p['valid_from'])
+    if not timedelta(0) < span <= timedelta(hours=6):
+        fail('PLAN_WINDOW')
 
 
 def completeness(p, capacity=True, old=False):
@@ -226,6 +242,10 @@ def compatible(old, new, path=''):
             if k in ('description', 'summary', 'title'):
                 continue
             if path.endswith('/properties') and 'Arguments' not in path and 'ToolContext' not in path:
+                continue
+            # A new definition or a new event topic is additive; existing ones stay frozen.
+            if path in ('/$defs', '/x-events') and k not in (
+                    'ToolContext', 'ToolCall', 'ToolResult') and not k.endswith(('Arguments', 'Call', 'Evidence')):
                 continue
             fail('REVIEW_REQUIRED ' + path + '/' + k)
     elif isinstance(old, list) and isinstance(new, list):

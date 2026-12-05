@@ -47,3 +47,6 @@ observability/**/__pycache__/
 !copilot/
 !copilot/**
 copilot/**/__pycache__/
+!planner/
+!planner/**
+planner/**/__pycache__/

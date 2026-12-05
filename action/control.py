@@ -203,6 +203,45 @@ class Control:
         row = db.execute('SELECT state FROM action_plans WHERE transformer_id=%s AND active', (tx,)).fetchone()
         return row[0] if row else None
 
+    def thresholds(self, state, source):
+        """New policy version with source's thresholds. Active sagas keep their own policy snapshot."""
+        policy = dict(state['policy'], version=state['policy']['version'] + 1,
+                      **{k: source[k] for k in ('warning_pct', 'critical_pct', 'recovery_pct')})
+        validate('Policy', policy)
+        state['policy'] = policy
+        state['recovery'], state['recovery_end'] = 0, None
+
+    def release(self, state):
+        self.thresholds(state, default_policy())
+        state.pop('operating_limit', None)
+
+    def operating_plan(self, event, key, now):
+        """Apply or release a planner operating limit through the durable inbox."""
+        stamp(now)
+        validate('Plan', event)
+        p = event['payload']
+        if key != p['transformer_id']:
+            raise ValueError('PARTITION_KEY')
+        with self.transaction() as db:
+            version, state = self.transformer(db, key)
+            if not self.inbox(db, 'plan', event, now):
+                return 'DUPLICATE'
+            if instant(p['valid_until']) <= now:
+                return 'EXPIRED'
+            limit = state.get('operating_limit')
+            if event['event_type'] == 'plan.released':
+                if not limit or limit['plan_id'] != p['plan_id']:
+                    return 'STALE_RELEASE'
+                self.release(state)
+                outcome = 'RELEASED'
+            else:
+                self.thresholds(state, p)
+                state['operating_limit'] = {k: p[k] for k in (
+                    'plan_id', 'valid_until', 'rating_factor', 'critical_pct', 'trigger', 'approved_by')}
+                outcome = 'APPLIED'
+            self.save_transformer(db, key, version, state)
+            return outcome
+
     @traced('control.load', event_arg=1)
     def load(self, event, key, now):
         stamp(now)
@@ -227,6 +266,10 @@ class Control:
                 return 'HISTORICAL'
             state['latest'] = p
             valid = fresh(p, now)
+            limit = state.get('operating_limit')
+            if limit and now >= instant(limit['valid_until']):
+                # An expired operating limit lapses even if its release event never arrives.
+                self.release(state)
             policy = state['policy']
             state['health'] = ('SAFE_HOLD' if not valid else 'CRITICAL' if p['utilization_pct'] >= policy['critical_pct']
                                else 'WARNING' if p['utilization_pct'] >= policy['warning_pct'] else 'NORMAL')

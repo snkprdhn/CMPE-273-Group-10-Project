@@ -79,6 +79,19 @@ spec:
 apiVersion: kafka.strimzi.io/v1beta2
 kind: KafkaTopic
 metadata:
+  name: plan
+  labels: {strimzi.io/cluster: grid, grid-stage: topics}
+spec:
+  topicName: integration-kind.grid.plan.v1
+  partitions: 3
+  replicas: 1
+  config:
+    min.insync.replicas: 1
+    retention.ms: 86400000
+---
+apiVersion: kafka.strimzi.io/v1beta2
+kind: KafkaTopic
+metadata:
   name: telemetry-late
   labels: {strimzi.io/cluster: grid, grid-stage: topics}
 spec:

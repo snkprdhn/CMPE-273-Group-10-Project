@@ -18,9 +18,11 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 from uuid import NAMESPACE_URL, uuid5
 
 from devices.common import bounded_float, METRICS, event, instant, log, monitor, stamp, utc, validate
+from devices.sessions import BoostFull, DRIVER, Sessions, VAN
 
 WINDOW = 5
 # Per device mix of a transformer: 55% meters, 35% chargers, 10% solar.
@@ -183,12 +185,15 @@ class FleetEdge:
 class Control(BaseHTTPRequestHandler):
     knobs = None
     token = None
+    sessions = None
 
-    def reply(self, code, body):
+    def reply(self, code, body, headers=()):
         raw = json.dumps(body).encode()
         self.send_response(code)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(raw)))
+        for name, value in headers:
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(raw)
 
@@ -196,10 +201,47 @@ class Control(BaseHTTPRequestHandler):
         return bool(self.token) and self.headers.get('Authorization') == 'Bearer ' + self.token
 
     def do_GET(self):
-        if self.path == '/status' and self.authorized():
-            self.reply(200, self.knobs.status())
-        else:
-            self.reply(404 if self.authorized() else 401, {'error': 'unavailable'})
+        if not self.authorized():
+            return self.reply(401, {'error': 'unavailable'})
+        url = urlsplit(self.path)
+        if url.path == '/status' and not url.query:
+            return self.reply(200, self.knobs.status())
+        if self.sessions is None or not url.path.startswith('/sessions'):
+            return self.reply(404, {'error': 'unavailable'})
+        if url.path == '/sessions':
+            try:
+                query = parse_qs(url.query, keep_blank_values=True, strict_parsing=bool(url.query), max_num_fields=4)
+                if set(query) - {'transformer', 'role'} or any(len(v) != 1 for v in query.values()):
+                    raise ValueError('allowed query parameters: transformer, role (once each)')
+                transformer, role = query.get('transformer', [None])[0], query.get('role', [None])[0]
+                if transformer is not None:
+                    validate('Id', transformer)
+                if role is not None and role not in (DRIVER, VAN):
+                    raise ValueError('role must be DRIVER or DEPOT_VAN')
+            except Exception as exc:
+                return self.reply(400, {'error': str(exc).split('\n')[0][:200]})
+            return self.reply(200, {'sessions': self.sessions.list(transformer, role)})
+        device = url.path[len('/sessions/'):] if url.path.startswith('/sessions/') else ''
+        if url.query or device not in self.sessions:
+            return self.reply(404, {'error': 'unknown session'})
+        self.reply(200, self.sessions.get(device))
+
+    def session_post(self, body):
+        if self.sessions is None:
+            return self.reply(404, {'error': 'unknown path'})
+        fields = {'/boost': {'device_id', 'minutes'}, '/ready_by': {'device_id', 'ready_by', 'target_soc_pct'}}[self.path]
+        if not isinstance(body, dict) or set(body) != fields:
+            raise ValueError('body fields must be exactly: ' + ', '.join(sorted(fields)))
+        device = body['device_id']
+        if not isinstance(device, str) or device not in self.sessions:
+            return self.reply(404, {'error': 'unknown session'})
+        try:
+            if self.path == '/boost':
+                return self.reply(200, self.sessions.boost(device, body['minutes']))
+            return self.reply(200, self.sessions.ready_by(device, body['ready_by'], body['target_soc_pct']))
+        except BoostFull as full:
+            self.reply(409, {'error': 'boost slots full', 'retry_after_seconds': full.retry_after},
+                       [('Retry-After', str(full.retry_after))])
 
     def do_POST(self):
         if not self.authorized():
@@ -209,6 +251,8 @@ class Control(BaseHTTPRequestHandler):
             if not 0 < length <= 1024:
                 raise ValueError('body required, at most 1 KiB')
             body = json.loads(self.rfile.read(length))
+            if self.path in ('/boost', '/ready_by'):
+                return self.session_post(body)
             if self.path == '/inject':
                 self.knobs.inject(body['kind'], body['seconds'])
             elif self.path == '/knobs':
@@ -225,8 +269,8 @@ class Control(BaseHTTPRequestHandler):
         pass
 
 
-def serve_control(knobs, token, port, host='0.0.0.0'):
-    handler = type('Handler', (Control,), dict(knobs=knobs, token=token))
+def serve_control(knobs, token, port, host='0.0.0.0', sessions=None):
+    handler = type('Handler', (Control,), dict(knobs=knobs, token=token, sessions=sessions))
     server = ThreadingHTTPServer((host, port), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
@@ -314,9 +358,10 @@ def main():
     knobs = Knobs(*(float(env.get(f'FLEET_{n.upper()}', v)) for n, v in
                     (('late', .01), ('duplicate', .01), ('drop', .003), ('very_late', .001))))
     knobs.heroes = tuple(heroes)
+    sessions = Sessions([(c['device_id'], c['transformer_id']) for c in capabilities if c['controllable']])
     token = env.get('FLEET_CONTROL_TOKEN')
     if token:
-        serve_control(knobs, token, int(env.get('FLEET_CONTROL_PORT', 8003)))
+        serve_control(knobs, token, int(env.get('FLEET_CONTROL_PORT', 8003)), sessions=sessions)
     stopped = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stopped.set())
@@ -399,16 +444,17 @@ def main():
                                     ev and hero and knobs.is_forced(tx),
                                     solar_scale=knobs.solar_scale(tx) if kind == 'SOLAR' else 1)
                 record_offered(offered_totals, tx, wanted, len(by_tx[tx]))
+                rate = states[device].current()[0] if controlled else None
                 if controlled:
-                    rate = states[device].current()[0]
                     # A commanded limit is what the charger delivers. At the maximum it follows demand.
                     power = rate if rate < EV_MAX - 1e-9 else wanted
-                    extra = dict(current_rate_kw=power, minimum_rate_kw=EV_MIN, priority=1 + int(frac(device) * 3))
-                elif ev:
-                    power = wanted
-                    extra = dict(current_rate_kw=power, minimum_rate_kw=EV_MIN, priority=1 + int(frac(device) * 3))
                 else:
-                    power, extra = wanted, None
+                    power = wanted
+                extra = None
+                if ev:
+                    extra = dict(current_rate_kw=power, minimum_rate_kw=EV_MIN, priority=1 + int(frac(device) * 3))
+                    if device in sessions:   # hero charger: session ID, departure and effective priority
+                        extra.update(sessions.update(device, power, wanted, WINDOW, rate))
                 value = reading(device, kind, tx, boot, window, at, utc(), run, power, extra)
                 if not controlled:
                     roll = rng.random()
