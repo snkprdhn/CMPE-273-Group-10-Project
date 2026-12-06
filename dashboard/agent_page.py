@@ -7,6 +7,7 @@ rendered as plain text; control decisions stay with the planner rules and Action
 """
 from datetime import datetime, timezone
 from html import escape
+import time
 import math
 
 from fastapi import Request
@@ -319,13 +320,13 @@ def split_bar(split):
     if not isinstance(split, dict) or not number(split.get('limit_kw')):
         return ''
     limit = split['limit_kw']
-    home = split.get('home_kw') if number(split.get('home_kw')) else 0.0
+    home = next((split[k] for k in ('home_base_kw', 'home_kw') if number(split.get(k))), 0.0)     # without AC
     peak = split.get('home_peak_kw') if number(split.get('home_peak_kw')) else home
     ev = max(0.0, split.get('ev_budget_kw')) if number(split.get('ev_budget_kw')) else 0.0
     extra = max(0.0, peak - home)
     scale = max(limit, home + extra + ev, split.get('capacity_kw') if number(split.get('capacity_kw')) else 0) or 1
     parts = ''.join(f'<i class="{cls}" style="width:{max(0.0, v) / scale * 100:.1f}%" title="{title} {fmt(v)} kW"></i>'
-                    for cls, v, title in (('home', home, 'Homes now'), ('ac', extra, 'Extra home AC at the peak'), ('ev', ev, 'EV budget')) if v > 0)
+                    for cls, v, title in (('home', home, 'Homes without AC'), ('ac', extra, 'Home AC at the peak'), ('ev', ev, 'EV budget')) if v > 0)
     temp = f', {fmt(split.get("peak_temp_c"), 0)} °C' if number(split.get('peak_temp_c')) else ''
     label = (f'Homes {fmt(peak)} kW · <span style="color:{EV_COLOR if ev > 0 else RED}">EVs {fmt(ev)} kW</span> · '
              f'limit {fmt(limit)} kW @ {escape(str(split.get("peak_hour") or "–"))}{temp}')
@@ -340,7 +341,7 @@ def reserve_text(split):
     return f'Reserve {fmt(split["home_peak_kw"])} kW for homes, cap EVs at {fmt(max(0.0, split["ev_budget_kw"]))} kW'
 
 
-SPLIT_LEGEND = (f'<div class="pa-legend"><span><b class="ag-key home"></b>homes now</span><span><b class="ag-key ac"></b>extra AC at peak</span>'
+SPLIT_LEGEND = (f'<div class="pa-legend"><span><b class="ag-key home"></b>homes without AC</span><span><b class="ag-key ac"></b>home AC at peak</span>'
                 f'<span><b class="ag-key ev"></b>EV budget</span><span><b class="ag-key lim"></b>limit</span></div>')
 
 
@@ -378,7 +379,7 @@ def feed_events(plans):
         outcome = p.get('outcome') if isinstance(p.get('outcome'), dict) else None
         seen = parse((outcome or {}).get('observed_until'))
         end = seen if status == 'RELEASED' else parse(p.get('valid_until')) if status == 'EXPIRED' else None
-        if end:                                   # listed before the verdict: at the same instant it reads newest-first
+        if end and p.get('approved_by') and end.timestamp() <= time.time():   # only applied limits come back; never in the future
             out.append((end, '#a78bfa', f'{"Released" if status == "RELEASED" else "Expired"} · {tx} back to 95 %'))
         if outcome and seen:
             predicted = pct((p.get('prediction') or {}).get('peak_with_pct'))

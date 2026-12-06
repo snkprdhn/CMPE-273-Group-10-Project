@@ -69,10 +69,12 @@ def capacity_split(obs, hourly, limit_pct):
     ev, solar = obs.get('ev_kw') or 0.0, abs(obs.get('solar_kw') or 0.0)
     peak = max(hourly, key=lambda h: h['temp_c'])
     hour = local_hour(parse(peak['time']))
-    ac = min(AC_MAX, max(1.0, 1 + AC_PER_C * max(0.0, peak['temp_c'] - AC_BASE_C)))
-    limit_kw, home_peak = capacity * limit_pct / 100, home * ac
+    ac_of = lambda temp: min(AC_MAX, max(1.0, 1 + AC_PER_C * max(0.0, temp - AC_BASE_C)))
+    ac = ac_of(peak['temp_c'])
+    base = home / ac_of(hourly[0]['temp_c'])      # measured home load already includes today's AC
+    limit_kw, home_peak = capacity * limit_pct / 100, base * ac
     values = {'capacity_kw': capacity, 'limit_pct': limit_pct, 'limit_kw': limit_kw, 'home_kw': home, 'ev_kw': ev,
-              'solar_kw': solar, 'peak_hour': f'{hour:02d}:00', 'peak_temp_c': peak['temp_c'], 'ac_factor': ac,
+              'solar_kw': solar, 'home_base_kw': base, 'peak_hour': f'{hour:02d}:00', 'peak_temp_c': peak['temp_c'], 'ac_factor': ac,
               'home_peak_kw': home_peak, 'ev_budget_kw': max(0.0, limit_kw - home_peak),
               'headroom_kw': limit_kw - (home + ev - solar)}
     return {k: round(v, 1) if isinstance(v, float) else v for k, v in values.items()}

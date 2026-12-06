@@ -23,13 +23,13 @@ def test_caiso_parse_uses_last_measured_and_last_complete_rows():
                                         'peak_forecast_mw': 52061.0, 'co2_tph': 9780.0}
 
 
-def test_split_math_uses_the_hottest_evening_hour():
+def test_split_math_uses_the_hottest_hour_and_measured_ac():
     w = weather(T0 + 3 * 3600, temps=(30.0, 40.0, 48.0, 42.0, 35.0, 30.0))    # 17:00..22:00 local
     obs = {'capacity_kw': 111.9, 'home_kw': 34.0, 'ev_kw': 50.0, 'solar_kw': -4.0}
     split = capacity_split(obs, w['hourly'], 95.0)
     assert split == {'capacity_kw': 111.9, 'limit_pct': 95.0, 'limit_kw': 106.3, 'home_kw': 34.0, 'ev_kw': 50.0,
-                     'solar_kw': 4.0, 'peak_hour': '19:00', 'peak_temp_c': 48.0, 'ac_factor': 2.0,
-                     'home_peak_kw': 68.0, 'ev_budget_kw': 38.3, 'headroom_kw': 26.3}
+                     'solar_kw': 4.0, 'home_base_kw': 26.8, 'peak_hour': '19:00', 'peak_temp_c': 48.0, 'ac_factor': 2.0,
+                     'home_peak_kw': 53.5, 'ev_budget_kw': 52.8, 'headroom_kw': 26.3}
     assert capacity_split({'capacity_kw': 111.9}, w['hourly'], 95.0) is None
 
 
