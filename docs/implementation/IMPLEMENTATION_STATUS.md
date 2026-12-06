@@ -4,6 +4,41 @@ The system runs on the AKS review cluster (`smart-grid-aks-review`, namespace `p
 
 ## Current milestone: product personas and planner agent (deployed on AKS 2026-12-05)
 
+### Terraform Azure provisioning configuration (2026-12-07, not deployed)
+
+User-requested configuration added under `infra/terraform`: dedicated resource
+group, Basic ACR, Free AKS with `system12` DS12_v2 and `flinkd11` D11_v2 (one
+worker each), Cilium overlay, explicit workstation API `/32` allowlist, SSH and
+automatic upgrades/scaling disabled, Flink label/taint, kubelet AcrPull, and the
+`review-ingress` Standard public IP in the managed node group. AzureRM 4.54.0 and
+AzAPI 2.9.0 are locked; Terraform 1.13.5 is project-local. State/private inputs and
+saved plans are ignored. Critical resource deletion is guarded with
+`prevent_destroy`. Existing deployment and presentation files were preserved.
+
+Executed local verification:
+
+- `.venv/bin/terraform -chdir=infra/terraform init -backend=false -upgrade`:
+  PASS, signed pinned providers installed and lock generated; no Azure resources.
+- `.venv/bin/terraform -chdir=infra/terraform fmt -check -recursive`: PASS.
+- `.venv/bin/terraform -chdir=infra/terraform validate -no-color`: PASS.
+- `.venv/bin/terraform -chdir=infra/terraform test -no-color`: **4 passed**,
+  mocked topology/identity/ingress wiring plus rejection of open API access,
+  malformed IPs, and floating Kubernetes versions. Initial local checks caught
+  an unsupported AzAPI 2.7.0 API schema and test collection-type/override timing
+  errors; corrected before the passing run.
+- `git diff --check`: PASS.
+
+Not executed: authenticated Azure plan/apply/import, regional version/SKU/quota
+and price checks, budget/spending-limit checks, Kubernetes bootstrap, image build
+or deployment, hosted verification. No cloud changes or Git commit/push.
+Terraform provisions infrastructure only; Helm/Kustomize continue owning
+workloads. The existing `tools.aks_review` bootstrap requires one node and is
+not updated by this request. Existing cluster adoption needs exact imports and
+a reviewed no-replacement plan. The example patch version is historical, not
+verified as available today. Next for this configuration: owner-authorized
+Azure preflight and plan, then separately adapt two-node workload bootstrap and
+target-specific URLs/credentials/checks before any fresh-environment acceptance.
+
 Design: [product direction](../design/PRODUCT_DIRECTION.md). AGENTS.md now allows small authored JS/CSS in NiceGUI, makes AKS the
 hosted target after small local testing, and allows Open-Meteo and OpenRouter calls with timeouts, budgets and fallbacks.
 The cleanup milestone is committed as `77e9f4f`.

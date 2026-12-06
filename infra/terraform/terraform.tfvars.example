@@ -1,0 +1,12 @@
+# Copy to ignored terraform.tfvars. Replace every placeholder before use.
+# New names below deliberately differ from the existing professor deployment.
+subscription_id                 = "00000000-0000-0000-0000-000000000000"
+resource_group_name             = "rg-smart-grid-sandbox"
+cluster_name                    = "smart-grid-aks-sandbox"
+acr_name                        = "replacewithuniqueacrname"
+ingress_dns_label               = "replace-with-unique-grid-host"
+location                        = "denmarkeast"
+acr_location                    = "canadacentral"
+# Historical provisioning version, NOT a claim of current regional availability.
+kubernetes_version              = "1.34.12"
+api_server_authorized_ip_ranges = ["198.51.100.10/32"]
