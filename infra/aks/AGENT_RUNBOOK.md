@@ -6,6 +6,13 @@ environment. Read [AGENTS.md](../../AGENTS.md) and
 [implementation status](../../docs/implementation/IMPLEMENTATION_STATUS.md)
 before changing code. The local kind workflow remains the baseline.
 
+The optional [Terraform configuration](../terraform/README.md) describes Azure
+provisioning for the newer two-worker topology recorded in the master guide.
+It has local validation only and does not install workloads or adopt the existing
+cluster. Historical one-worker provisioning examples below and the
+`tools.aks_review` one-node bootstrap are not a complete fresh-install procedure
+for that two-worker configuration. Current deployments use scoped updates.
+
 ## 1. Identify the target and verify scope
 
 The professor demo uses Azure for Students, resource group

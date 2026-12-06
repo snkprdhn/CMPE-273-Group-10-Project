@@ -1,5 +1,6 @@
 # Infrastructure
 
+- [terraform](terraform/README.md): Azure infrastructure provisioning for the recorded two-worker topology; application deployment remains a separate stage.
 - [kind](kind/README.md): the local developer and three-broker review profiles on Docker Desktop. Helm installs Strimzi, the Flink Kubernetes Operator and PostgreSQL. Kustomize declares the workloads and policies. Calico enforces NetworkPolicy.
 - [aks](aks/README.md) and the [AKS runbook](aks/AGENT_RUNBOOK.md): the hosted review overlay (managed disks, Cilium, Caddy HTTPS, three-hour Kafka retention) and how to roll out by image digest.
 - [hosted](hosted/README.md): settings shared by the hosted overlays (identity, retention).
