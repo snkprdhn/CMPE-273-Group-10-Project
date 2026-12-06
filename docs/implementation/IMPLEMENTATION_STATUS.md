@@ -100,8 +100,8 @@ fetches NWS alerts and CAISO Today's Outlook (keyless, 10 min cache, stale on fa
 capacity split (home load without AC, AC at the hottest forecast hour, EV budget = derated limit − homes), frozen into
 each plan. `/agent` is the hub: loop strip, live data, capacity split, plan cards with the split, reasoning feed. Agent is
 second in the nav, the heat-wave card is first on `/home`. Verified: `tests/planner` 115 passed, `tests/devices/test_fleet.py`
-31 passed, `tests/dashboard` (no browser) 206 passed; on AKS fleet `bf05dceb…`, planner `53eecb5c…`, ui `868652a4…`,
-`tools.demo_check` 29 PASS, `/home` heat-wave case PASS, live `signals.nws`/`signals.caiso` status ok.
+31 passed, `tests/dashboard` (no browser) 206 passed; on AKS fleet `bf05dceb…`, planner `53eecb5c…`, ui `b54fe6a9…`,
+`tools.demo_check` 29 PASS, all 9 `/home` use cases PASS (each non-agent case first ends the heat wave and releases weather limits), live `signals.nws`/`signals.caiso` status ok.
 
 ## Deployed on AKS (last recorded rollout, 2026-12-05)
 
