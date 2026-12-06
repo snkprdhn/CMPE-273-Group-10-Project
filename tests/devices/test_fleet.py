@@ -573,3 +573,21 @@ def test_session_control_endpoints_over_http():
     finally:
         no_sessions.shutdown()
         no_sessions.server_close()
+
+
+def test_heat_wave_scales_hero_homes_and_zero_ends_it():
+    now = [0.0]
+    knobs = Knobs(clock=lambda: now[0])
+    knobs.heroes = tuple(f'tx-{i:03d}' for i in range(1, 7))
+    args = ('meter-001-01', 'SMART_METER', 1, False, 100, 20)
+    knobs.inject('heat_wave', 10800)
+    assert knobs.status()['active']['heat_wave'] == 10800
+    assert offered_kw(*args, home_scale=knobs.home_scale('tx-001')) > 1.8 * offered_kw(*args)
+    assert knobs.home_scale('tx-006') == 1
+    knobs.inject('heat_wave', 0)
+    assert knobs.home_scale('tx-001') == 1 and 'heat_wave' not in knobs.status()['active']
+    for seconds in (-1, 10801):
+        with pytest.raises(ValueError):
+            knobs.inject('heat_wave', seconds)
+    with pytest.raises(ValueError):
+        knobs.inject('cloud_cover', 0)

@@ -730,6 +730,7 @@ def register(planner=None):
 
     `planner` (PlannerClient or its fixture fake) feeds the proposal banner; without it /live has no banner."""
     data = from_environment()
+    persona_ui.SHARED['fleet'] = data          # /agent reuses it for the heat-wave fleet control and the throttled count
     holder = {'task': None}
 
     async def start():
@@ -1096,8 +1097,10 @@ def register(planner=None):
             plan_strip.clear()
             plan_strip.set_visibility(bool(key))
             with plan_strip:
-                ui.icon('smart_toy', size='18px').style('color:#38bdf8')
-                ui.label('Agent limits').classes('font-bold')
+                with ui.link(target='/agent').classes('row items-center gap-1 no-wrap').style('color:#7dd3fc;text-decoration:none') \
+                        .tooltip('Set by the planner agent: open it'):
+                    ui.icon('smart_toy', size='20px').style('color:#38bdf8')
+                    ui.label('Agent limits').classes('font-bold')
                 for plan_id, tx, limit, text in key:
                     with ui.row().classes('items-center gap-0 no-wrap'):
                         ui.button(f'{tx} · {limit} %', on_click=lambda t=tx: choose(t)).props('flat dense no-caps').classes('pa-chip tx').tooltip(text)

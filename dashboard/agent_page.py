@@ -71,6 +71,44 @@ CSS = '''
 .pa-src span { white-space:nowrap; }
 .pa-meta { font-size:12px; color:#a1a1aa; display:flex; align-items:center; gap:6px; }
 @media(max-width:1100px) { .pa-dec-grid { grid-template-columns:minmax(0,1fr); } }
+.ag-ic { font-size:18px; vertical-align:middle; margin-right:6px; }
+.ag-loop { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:18px; width:100%; }
+.ag-step { position:relative; background:#18181b; border:1px solid #27272a; border-radius:12px; padding:10px 14px; display:flex; flex-direction:column; gap:3px; min-width:0; }
+.ag-step:not(:last-child)::after { content:'\\2192'; position:absolute; right:-15px; top:50%; transform:translateY(-50%); color:#52525b; font-size:16px; }
+.ag-step.hot { border-color:#38bdf8; background:linear-gradient(180deg,#38bdf81f,#18181b 80%); box-shadow:0 0 0 1px #38bdf855, 0 0 18px #38bdf833; }
+.ag-step-h { display:flex; align-items:center; gap:2px; font-size:12px; letter-spacing:.08em; text-transform:uppercase; color:#a1a1aa; font-weight:700; }
+.ag-step-h .pa-badge { margin-left:auto; }
+.ag-step b { font-size:17px; color:#fafafa; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.ag-step small, .ag-sig small { font-size:12px; color:#a1a1aa; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.ag-step small > span { margin-right:8px; }
+.ag-sees { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; width:100%; }
+.ag-sig { background:#09090b; border:1px solid #27272a; border-radius:10px; padding:8px 12px; display:flex; flex-direction:column; gap:4px; min-width:0; }
+.ag-sig-h { display:flex; align-items:center; justify-content:space-between; font-size:13px; color:#e4e4e7; font-weight:600; }
+.ag-sig b { font-size:24px; color:#fafafa; line-height:1.1; }
+.ag-sig em { font-style:normal; font-size:11px; color:#71717a; }
+.ag-sig .pa-chip { align-self:flex-start; color:#fdba74; }
+.ag-mini { margin-top:4px; }
+.ag-note { font-size:11px; color:#a1a1aa; }
+.ag-split-row { display:grid; grid-template-columns:70px minmax(0,1fr); gap:10px; align-items:center; padding:5px 0; }
+.ag-split-row + .ag-split-row { border-top:1px solid #1f1f23; }
+.ag-split { display:flex; flex-direction:column; gap:3px; min-width:0; }
+.ag-split-bar { position:relative; display:flex; height:16px; background:#27272a; border-radius:5px; }
+.ag-split-bar > i { height:100%; }
+.ag-split-bar > i:first-child { border-radius:5px 0 0 5px; }
+.ag-split-bar .home, .ag-key.home { background:#38bdf8; }
+.ag-split-bar .ac, .ag-key.ac { background:repeating-linear-gradient(45deg,#fb923c 0 4px,#fb923c66 4px 8px); }
+.ag-split-bar .ev, .ag-key.ev { background:#34d399; }
+.ag-split-bar > s { position:absolute; top:-4px; bottom:-4px; width:3px; margin-left:-1px; background:#fafafa; border-radius:2px; }
+.ag-split-l { font-size:12px; color:#d4d4d8; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.ag-key { display:inline-block; width:12px; height:10px; border-radius:2px; margin-right:5px; vertical-align:middle; }
+.ag-key.lim { width:3px; height:12px; background:#fafafa; }
+.ag-reserve { font-size:15px; font-weight:700; color:#fafafa; }
+.ag-feed { list-style:none; margin:0; padding:0 0 0 4px; border-left:2px solid #27272a; }
+.ag-feed li { position:relative; display:grid; grid-template-columns:62px minmax(0,1fr); gap:8px; align-items:baseline; padding:4px 0 4px 12px; font-size:13px; color:#e4e4e7; }
+.ag-feed li > .dot { position:absolute; left:-6px; top:9px; width:10px; height:10px; margin:0; }
+.ag-feed time { font-size:12px; color:#a1a1aa; font-variant-numeric:tabular-nums; }
+.pa-act-split { grid-column:1 / -1; padding:0 0 4px; }
+@media(max-width:1100px) { .ag-loop, .ag-sees { grid-template-columns:repeat(2,minmax(0,1fr)); } }
 '''
 
 
@@ -126,6 +164,249 @@ def sources_html(sources):
         color, text = SOURCE_STATUS.get(entry.get('status'), (GREY, str(entry.get('status') or 'unknown')))
         parts.append(f'<span><span class="dot" style="background:{color}"></span>{escape(name)}: {escape(text)}</span>')
     return f'<div class="pa-src">{"".join(parts)}</div>' if parts else ''
+
+
+# ---- the hub: agent loop, what the agent sees, capacity split, reasoning feed ---------------------------------
+
+STATUS_CHIP = {'ok': (GREEN, 'live'), 'fixture': (NEUTRAL, 'fixture'), 'stale': (AMBER, 'stale'), 'unavailable': (RED, 'unavailable'),
+               'scenario': (AMBER, 'scenario'), 'fallback': (AMBER, 'fallback'), 'log': (NEUTRAL, 'log only')}
+GOOD = ('ok', 'fixture', 'scenario', 'log')
+LOOP = (('sense', 'Sense', 'sensors'), ('forecast', 'Forecast', 'thermostat'), ('plan', 'Plan', 'route'),
+        ('act', 'Act', 'bolt'), ('verify', 'Verify', 'verified'))
+HOME_COLOR, AC_COLOR, EV_COLOR = '#38bdf8', '#fb923c', GREEN
+
+
+def icon(name, color=NEUTRAL):
+    return f'<i class="material-icons ag-ic" aria-hidden="true" style="color:{color}">{escape(name)}</i>'
+
+
+def status_chip(entry):
+    status = entry.get('status') if isinstance(entry, dict) else None
+    color, text = STATUS_CHIP.get(status, (GREY, 'no data' if status is None else str(status)))
+    return badge(text, color)
+
+
+def age(value, now=None):
+    moment = parse(value)
+    if moment is None:
+        return ''
+    return persona_ui.age_text(((now or datetime.now(timezone.utc)) - moment).total_seconds())
+
+
+def sensed(state):
+    """[(name, status entry)] of the four inputs the agent reads: load, weather, NWS alerts, CAISO."""
+    sources, signals = state.get('sources') or {}, state.get('signals') or {}
+    return [('Load', sources.get('prometheus')), ('Weather', sources.get('weather')), ('NWS', signals.get('nws')),
+            ('CAISO', signals.get('caiso'))]
+
+
+def peak_forecast(weather, now=None):
+    """(temp_c, time) of the hottest upcoming forecast hour, or (None, None)."""
+    rows = [r for r in upcoming(weather.get('hourly'), now) if isinstance(r, dict) and number(r.get('temp_c'))]
+    if not rows:
+        return None, None
+    top = max(rows, key=lambda r: r['temp_c'])
+    return top['temp_c'], top.get('time')
+
+
+def hot_step(state):
+    """The loop step that is happening now: a decision waiting, a limit being held, a verdict, a heat forecast, else sensing."""
+    plans = state.get('plans') or []
+    if any(p.get('status') == 'PROPOSED' for p in plans):
+        return 'plan'
+    active = [p for p in plans if p.get('status') == 'ACTIVE']
+    if any(not isinstance(p.get('outcome'), dict) for p in active):
+        return 'act'
+    if active:
+        return 'verify'
+    weather = state.get('weather') or {}
+    rows = upcoming(weather.get('hourly'))[:3]
+    if weather.get('source') == 'scenario' or any(isinstance(r, dict) and number(r.get('rating_factor')) and r['rating_factor'] < 0.98 for r in rows):
+        return 'forecast'
+    return 'sense'
+
+
+def last_verified(plans):
+    done = [p for p in plans if isinstance(p.get('outcome'), dict)]
+    return max(done, key=lambda p: str(p['outcome'].get('observed_until') or p.get('created_at') or ''), default=None)
+
+
+def loop_steps(state, throttled=None):
+    """{step: (value, sub html)} for the Sense → Forecast → Plan → Act → Verify strip."""
+    plans, weather = state.get('plans') or [], state.get('weather') or {}
+    inputs = sensed(state)
+    ok = sum(1 for _, e in inputs if isinstance(e, dict) and e.get('status') in GOOD)
+    dots = ' '.join(f'<span title="{escape(n)}: {escape(str((e or {}).get("status") or "no data"))}"><span class="dot" style="background:'
+                    f'{STATUS_CHIP.get((e or {}).get("status"), (GREY,))[0]}"></span>{escape(n)}</span>' for n, e in inputs)
+    temp, at = peak_forecast(weather)
+    label = weather.get('label') or SOURCE_TEXT.get(weather.get('source'), 'no forecast yet')
+    proposed = [p for p in plans if p.get('status') == 'PROPOSED']
+    active = [p for p in plans if p.get('status') == 'ACTIVE']
+    newest = (proposed or active or [None])[0]
+    plan_sub = (f'{escape(str(newest.get("transformer_id")))} → {pct((newest.get("thresholds") or {}).get("critical_pct"))}'
+                if newest else 'no plan needed')
+    act_value = f'{len(active)} limit{"" if len(active) == 1 else "s"}' + (f' · {throttled} EVs throttled' if number(throttled) else '')
+    act_sub = ', '.join(f'{escape(str(p.get("transformer_id")))} {pct((p.get("thresholds") or {}).get("critical_pct"))}' for p in active[:3]) \
+        or 'default limit 95 %'
+    last = last_verified(plans)
+    if last:
+        out = last['outcome']
+        mark = '✓' if out.get('held') else '✗'
+        verify = (f'peak {pct(out.get("observed_peak_pct"))} {mark}',
+                  f'predicted {pct((last.get("prediction") or {}).get("peak_with_pct"))} · {escape(str(last.get("transformer_id")))}')
+    elif active:
+        verify = ('watching', f'{escape(str(active[0].get("transformer_id")))} since approval')
+    else:
+        verify = ('–', 'nothing to verify yet')
+    return {
+        'sense': (f'{ok}/{len(inputs)} sources', dots),
+        'forecast': (f'{fmt(temp, 0)} °C at {persona_ui.clock_text(at)}' if number(temp) else '–', escape(label)),
+        'plan': (f'{len(proposed)} proposed · {len(active)} active', plan_sub),
+        'act': (act_value, act_sub),
+        'verify': verify,
+    }
+
+
+def loop_html(state, throttled=None):
+    steps, hot = loop_steps(state, throttled), hot_step(state)
+    cards = []
+    for key, name, glyph in LOOP:
+        value, sub = steps[key]
+        on = key == hot
+        cards.append(f'<div class="ag-step{" hot" if on else ""}" role="listitem" data-step="{key}"><div class="ag-step-h">{icon(glyph, BLUE if on else NEUTRAL)}'
+                     f'<span>{name}</span>{badge("now", BLUE) if on else ""}</div><b>{escape(value)}</b><small>{sub}</small></div>')
+    return f'<div class="ag-loop" role="list" aria-label="Agent loop">{"".join(cards)}</div>'
+
+
+def signal_card(glyph, title, entry, big, sub, extra='', now=None):
+    when = age((entry or {}).get('fetched_at'), now)
+    return (f'<div class="ag-sig"><div class="ag-sig-h"><span>{icon(glyph, BLUE)}{escape(title)}</span>{status_chip(entry)}</div>'
+            f'<b>{big}</b>{extra}<small>{sub}</small><em>{escape(when)}</em></div>')
+
+
+def sees_html(state, now=None):
+    """Weather, NWS alerts and CAISO as three cards with a status chip and age each."""
+    weather, signals = state.get('weather') or {}, state.get('signals') or {}
+    first = next((r for r in upcoming(weather.get('hourly'), now) if isinstance(r, dict)), {})
+    temp, at = peak_forecast(weather, now)
+    label = weather.get('label') or SOURCE_TEXT.get(weather.get('source'), 'no forecast')
+    w_entry = dict((state.get('sources') or {}).get('weather') or {}, fetched_at=weather.get('fetched_at'))
+    cards = [signal_card('wb_sunny', 'Weather · San Jose', w_entry, f'{fmt(first.get("temp_c"), 1)} °C',
+                         f'peak {fmt(temp, 0)} °C at {escape(persona_ui.clock_text(at))}', f'<span class="pa-chip">{escape(label)}</span>', now)]
+    nws = signals.get('nws') if isinstance(signals.get('nws'), dict) else None
+    alerts = [a for a in (nws or {}).get('alerts') or [] if isinstance(a, dict)]
+    head = str(alerts[0].get('headline') or alerts[0].get('event') or 'Alert') if alerts else ('No active alerts' if nws else 'No data yet')
+    severe = any(a.get('severity') in ('Severe', 'Extreme') for a in alerts)
+    cards.append(signal_card('warning_amber', 'NWS alerts', nws,
+                             f'<span style="color:{(RED if severe else AMBER) if alerts else GREEN}">{len(alerts)}</span>', escape(head), '', now))
+    caiso = signals.get('caiso') if isinstance(signals.get('caiso'), dict) else None
+    c = caiso or {}
+    demand, forecast, peak = c.get('demand_mw'), c.get('forecast_mw'), c.get('peak_forecast_mw')
+    bar = ''
+    if number(demand):
+        scale = max(v for v in (demand, forecast, peak) if number(v)) or 1
+        tick = f'<s style="left:{forecast / scale * 100:.1f}%" title="forecast"></s>' if number(forecast) else ''
+        share = f' · {demand / forecast * 100:.0f} % of forecast' if number(forecast) and forecast else ''
+        bar = (f'<div class="pa-bar ag-mini" role="img" aria-label="demand {fmt(demand)} MW{share}"><i style="width:{demand / scale * 100:.1f}%;'
+               f'background:{BLUE}"></i>{tick}</div><span class="ag-note">{fmt(demand)} of {fmt(forecast)} MW forecast</span>')
+    cards.append(signal_card('factory', 'CAISO grid', caiso, f'{fmt(demand)} MW' if number(demand) else '–',
+                             f'peak forecast {fmt(peak)} MW · CO₂ {fmt(c.get("co2_tph"))} t/h', bar, now))
+    return f'<div class="ag-sees">{"".join(cards)}</div>'
+
+
+def split_bar(split):
+    """Homes now, extra home AC at the peak (hatched), EV budget, with a white tick at the limit; '' without a split."""
+    if not isinstance(split, dict) or not number(split.get('limit_kw')):
+        return ''
+    limit = split['limit_kw']
+    home = split.get('home_kw') if number(split.get('home_kw')) else 0.0
+    peak = split.get('home_peak_kw') if number(split.get('home_peak_kw')) else home
+    ev = max(0.0, split.get('ev_budget_kw')) if number(split.get('ev_budget_kw')) else 0.0
+    extra = max(0.0, peak - home)
+    scale = max(limit, home + extra + ev, split.get('capacity_kw') if number(split.get('capacity_kw')) else 0) or 1
+    parts = ''.join(f'<i class="{cls}" style="width:{max(0.0, v) / scale * 100:.1f}%" title="{title} {fmt(v)} kW"></i>'
+                    for cls, v, title in (('home', home, 'Homes now'), ('ac', extra, 'Extra home AC at the peak'), ('ev', ev, 'EV budget')) if v > 0)
+    temp = f', {fmt(split.get("peak_temp_c"), 0)} °C' if number(split.get('peak_temp_c')) else ''
+    label = (f'Homes {fmt(peak)} kW · <span style="color:{EV_COLOR if ev > 0 else RED}">EVs {fmt(ev)} kW</span> · '
+             f'limit {fmt(limit)} kW @ {escape(str(split.get("peak_hour") or "–"))}{temp}')
+    return (f'<div class="ag-split" role="img" aria-label="Homes {fmt(peak)} kW, EVs {fmt(ev)} kW, limit {fmt(limit)} kW">'
+            f'<div class="ag-split-bar">{parts}<s style="left:{min(100.0, limit / scale * 100):.1f}%"></s></div>'
+            f'<div class="ag-split-l">{label}</div></div>')
+
+
+def reserve_text(split):
+    if not isinstance(split, dict) or not number(split.get('home_peak_kw')) or not number(split.get('ev_budget_kw')):
+        return ''
+    return f'Reserve {fmt(split["home_peak_kw"])} kW for homes, cap EVs at {fmt(max(0.0, split["ev_budget_kw"]))} kW'
+
+
+SPLIT_LEGEND = (f'<div class="pa-legend"><span><b class="ag-key home"></b>homes now</span><span><b class="ag-key ac"></b>extra AC at peak</span>'
+                f'<span><b class="ag-key ev"></b>EV budget</span><span><b class="ag-key lim"></b>limit</span></div>')
+
+
+def splits_html(transformers):
+    rows = [f'<div class="ag-split-row" data-split="{escape(str(t.get("transformer_id")))}">{tx_link(t.get("transformer_id"))}'
+            f'{split_bar(t.get("split")) or "<span class=muted>waiting for the agent</span>"}</div>'
+            for t in sorted(transformers, key=lambda t: str(t.get('transformer_id'))) if t.get('managed')]
+    return ''.join(rows) or '<div class="muted text-sm">The agent reports no managed transformers yet.</div>'
+
+
+def feed_events(plans):
+    """(time, colour, html) entries of what the agent did, from the plan fields the planner keeps."""
+    out = []
+    for p in plans:
+        tx = tx_link(p.get('transformer_id'))
+        limit = pct((p.get('thresholds') or {}).get('critical_pct'))
+        split = p.get('split') if isinstance(p.get('split'), dict) else {}
+        status, created = p.get('status'), parse(p.get('created_at'))
+        if created:
+            if p.get('trigger') == 'WEATHER':
+                temp = split.get('peak_temp_c') if number(split.get('peak_temp_c')) else p.get('ambient_temp_c')
+                when = f' at {escape(str(split["peak_hour"]))}' if split.get('peak_hour') else ''
+                why = f'Forecast {fmt(temp, 0)} °C{when}' if number(temp) else 'Heat forecast'
+            else:
+                why = escape(trigger_text(p.get('trigger')))
+            out.append((created, AMBER, f'{why} → proposed limit {limit} on {tx}'))
+            if status == 'REJECTED':
+                out.append((created, NEUTRAL, f'Rejected by operator · {tx} keeps 95 %'))
+            if status == 'WITHDRAWN':
+                out.append((created, NEUTRAL, f'Withdrawn: the heat passed · {tx}'))
+        start = parse(p.get('valid_from'))
+        if p.get('approved_by') and start and status in ('ACTIVE', 'RELEASED', 'EXPIRED', 'FAILED'):
+            who = 'automatically' if str(p['approved_by']).upper() == 'AUTO' else 'by operator'
+            out.append((start, BLUE, f'Approved {who} → grid.plan.v1 → Action applied {limit} on {tx}'))
+        outcome = p.get('outcome') if isinstance(p.get('outcome'), dict) else None
+        seen = parse((outcome or {}).get('observed_until'))
+        end = seen if status == 'RELEASED' else parse(p.get('valid_until')) if status == 'EXPIRED' else None
+        if end:                                   # listed before the verdict: at the same instant it reads newest-first
+            out.append((end, '#a78bfa', f'{"Released" if status == "RELEASED" else "Expired"} · {tx} back to 95 %'))
+        if outcome and seen:
+            predicted = pct((p.get('prediction') or {}).get('peak_with_pct'))
+            out.append((seen, GREEN if outcome.get('held') else RED,
+                        f'Verified: peak {pct(outcome.get("observed_peak_pct"))} (predicted {predicted}) {"✓ held" if outcome.get("held") else "✗ over"} · {tx}'))
+        if status == 'FAILED' and start:
+            out.append((start, RED, f'Approval not confirmed · precautionary release on {tx}'))
+    return sorted(out, key=lambda e: e[0], reverse=True)
+
+
+def feed_html(plans, limit=8):
+    items = feed_events(plans)[:limit]
+    if not items:
+        return '<div class="muted text-sm">The agent is watching. Its decisions appear here.</div>'
+    return '<ol class="ag-feed">' + ''.join(f'<li><span class="dot" style="background:{color}"></span><time>{escape(persona_ui.clock_text(t))}</time>'
+                                          f'<span>{text}</span></li>' for t, color, text in items) + '</ol>'
+
+
+def throttled_count(fleet):
+    """EV chargers throttled right now from the shared FleetData poller of /live, or None when it is not there."""
+    if fleet is None:
+        return None
+    try:
+        from dashboard.fleet_data import charger_state, throttling_actions
+        held = throttling_actions(fleet.actions)
+        return sum(1 for c in fleet.chargers if charger_state(c, held) == 'Throttled')
+    except Exception:                         # the poller has no data yet or a row is malformed: say nothing
+        return None
 
 
 # ---- charts ----------------------------------------------------------------------------------------------------
@@ -381,13 +662,21 @@ def decision_card(plan, on_action):
             with ui.column().classes('gap-1 min-w-0'):
                 H(f'<div class="pa-dec-title">{tx_link(plan.get("transformer_id"))} · {escape(trigger_text(plan.get("trigger")))} '
                   f'{badge("PROPOSED", AMBER)}</div>')
-                ui.label(decision_sentence(plan)).classes('pa-dec-why')
-                H(f'<div class="pa-dec-meta">Proposed {escape(pt(plan.get("created_at")))} · Action still validates and fences every change</div>')
-            H(before_after_html(plan))
+                reserve = reserve_text(plan.get('split'))
+                if reserve:
+                    ui.label(reserve).classes('ag-reserve')
+                else:
+                    ui.label(decision_sentence(plan)).classes('pa-dec-why')
+                H(f'<div class="pa-dec-meta">New limit <b style="color:#fde68a">{pct((plan.get("thresholds") or {}).get("critical_pct"))}</b> '
+                  f'until {escape(pt(plan.get("valid_until")))} · proposed {escape(pt(plan.get("created_at")))} · Action fences every change</div>')
+            H(split_bar(plan.get('split')) or before_after_html(plan))
             with ui.element('div').classes('pa-dec-actions'):
                 ui.button('Approve', icon='check', on_click=lambda: on_action('approve', plan['plan_id'])).props('unelevated no-caps color=positive')
                 ui.button('Reject', icon='close', on_click=lambda: on_action('reject', plan['plan_id'])).props('outline no-caps color=grey-4')
         with ui.expansion('Details').classes('pa-inline w-full'):
+            if split_bar(plan.get('split')):
+                ui.label(decision_sentence(plan)).classes('text-sm')
+                H(before_after_html(plan))
             plan_details(plan)
 
 
@@ -405,6 +694,8 @@ def active_row(plan, on_action):
         ui.label(f'{who} · {pt(plan.get("valid_from"))}').classes('muted')
         outcome = H('')
         ui.button('Release', icon='undo', on_click=lambda: on_action('release', plan['plan_id'])).props('outline dense no-caps color=grey-4')
+        if split_bar(plan.get('split')):
+            H(f'<div class="ag-reserve" style="font-size:13px">{escape(reserve_text(plan["split"]))}</div>{split_bar(plan["split"])}').classes('pa-act-split')
     return outcome
 
 
@@ -417,13 +708,14 @@ def register(planner):
     async def agent(request: Request):
         styles()
         ui.add_css(CSS)
-        status = header('Planner agent', 'Agent', request)
+        status = header('Grid agent', 'Agent', request)
         memo, sync, seen = {}, {'busy': False}, {'ok': False, 'at': None}
         charts, outcomes = {}, {}
 
         with ui.column().classes('pa-wrap'):
-            page_head('Planner agent', 'It proposes safe limits; you decide; Action enforces.')
+            page_head('GridBalance Agent', 'Senses, forecasts, plans, acts, verifies. You decide; Action enforces.')
             error = H('').classes('w-full')
+            loop = H('').classes('w-full')
             needs = ui.element('div').classes('pa-needs')
             needs.set_visibility(False)
             clear = H('<div class="pa-clear"><span class="dot" style="background:#34d399"></span>No decisions waiting. '
@@ -432,70 +724,80 @@ def register(planner):
             active_card = ui.element('div').classes('cr-card w-full')
             active_card.set_visibility(False)
             with ui.element('div').classes('pa-grid2'):
-                with ui.element('div').classes('cr-card'):
-                    with ui.row().classes('items-center justify-between w-full no-wrap'):
-                        H('<h3 style="margin:0">Load vs. safe limit · managed transformers</h3>')
-                        H(f'<div class="pa-legend"><span><i style="border-color:{LOAD_COLOR}"></i>load</span>'
-                          f'<span><i style="border-color:{GREY};border-top-style:dashed"></i>nameplate 95 %</span>'
-                          f'<span><i style="border-color:{AMBER}"></i>agent limit</span>'
-                          f'<span><i style="border-color:{AMBER};border-top-style:dashed"></i>proposed limit</span></div>')
-                    with ui.element('div').classes('pa-charts').style('margin-top:8px'):
-                        chart_box = ui.element('div').classes('pa-contents')
-                        with ui.element('div').props('id=agent-weather'):
-                            with ui.element('div').classes('pa-tile-h'):
-                                H('<b>Weather · San Jose</b>')
-                                source = H('')
-                            weather_now = H('')
-                            weather = H('')
-                            with ui.row().classes('items-center gap-1 no-wrap').style('margin-top:2px'):
-                                attribution = ui.label('').classes('muted').style('font-size:10px')
-                                ui.link('open-meteo.com', 'https://open-meteo.com/', new_tab=True).style('font-size:10px')
+                with ui.element('div').classes('pa-col'):
+                    with ui.element('div').classes('cr-card'):
+                        H('<h3>What the agent sees</h3>')
+                        sees = H('').classes('w-full')
+                    with ui.element('div').classes('cr-card'):
+                        with ui.row().classes('items-center justify-between w-full no-wrap'):
+                            H('<h3 style="margin:0">Capacity split · homes first, EVs get the rest</h3>')
+                            H(SPLIT_LEGEND)
+                        splits = H('').classes('w-full').style('margin-top:6px')
                 with ui.element('div').classes('pa-col'):
                     with ui.element('div').classes('cr-card'):
                         H('<h3>Agent controls</h3>')
                         auto = ui.switch('Auto-approve plans', on_change=lambda e: None if sync['busy'] else on_auto(e.value)).props('dense')
                         auto_hint = ui.label('').classes('muted text-xs').style('margin:-4px 0 6px 34px')
                         with ui.row().classes('items-center gap-3 no-wrap'):
-                            heat = ui.switch('Heat-wave scenario (40 °C)', on_change=lambda e: None if sync['busy'] else on_heat(e.value)).props('dense')
+                            heat = ui.switch('Heat-wave scenario', on_change=lambda e: None if sync['busy'] else on_heat(e.value)).props('dense')
                             minutes = ui.number('Minutes', value=60, min=15, max=180, step=15, precision=0).props('dense dark outlined').classes('w-20')
                         heat_hint = ui.label('').classes('muted text-xs').style('margin:-4px 0 0 34px')
+                        fleet_hint = ui.label('').classes('muted text-xs').style('margin:0 0 0 34px')
                         with ui.row().classes('items-center gap-3 w-full').style('margin-top:8px;border-top:1px solid #27272a;padding-top:8px'):
-                            sources = H('')
                             with ui.row().classes('pa-meta'):
                                 llm = H('')
                                 with ui.icon('info_outline').classes('pa-i').props('tabindex=0 aria-label="About the language model"'):
                                     llm_tip = ui.tooltip('')
                     with ui.element('div').classes('cr-card'):
-                        with ui.row().classes('items-center justify-between w-full no-wrap'):
-                            H('<h3 style="margin:0">Shift handover</h3>')
-                            report_button = ui.button('Shift report', icon='summarize', on_click=lambda: make_report()).props('unelevated dense no-caps color=primary')
-                        report_hint = ui.label('Summary of this shift for the next operator.').classes('muted text-sm')
-                        report = ui.label('').classes('pa-answer').props('role=status aria-live=polite data-testid=shift-report')
-                        report.set_visibility(False)
-                        with ui.row().classes('pa-meta') as report_meta:
-                            report_when = ui.label('')
-                            with ui.icon('info_outline').classes('pa-i').props('tabindex=0 aria-label="About this report"'):
-                                report_tip = ui.tooltip('')
-                        report_meta.set_visibility(False)
-                    with ui.element('div').classes('cr-card'):
-                        H('<h3>Ask GridBalance</h3>')
-                        with ui.row().classes('items-start gap-2 w-full no-wrap'):
-                            question = ui.input(placeholder='Why did the agent propose a lower limit?').props(
-                                'dense dark outlined counter maxlength=400 aria-label="Question for GridBalance"').classes('grow')
-                            ask_button = ui.button('Ask', icon='send', on_click=lambda: ask()).props('unelevated no-caps color=primary').style('min-height:40px')
-                        about = ui.select({'': 'About the whole grid'}, value='').props('dense dark outlined options-dense aria-label="Ask about"').classes('w-full')
-                        answer = ui.label('').classes('pa-answer').props('role=status aria-live=polite')
-                        answer.set_visibility(False)
-                        with ui.row().classes('pa-meta') as answer_meta:
-                            answer_source = ui.label('')
-                            with ui.icon('info_outline').classes('pa-i').props('tabindex=0 aria-label="About this answer"'):
-                                answer_tip = ui.tooltip('')
-                        answer_meta.set_visibility(False)
-                        question.on('keydown.enter', lambda: ask())
+                        H('<h3>Reasoning</h3>')
+                        feed = H('').classes('w-full')
             with ui.element('div').classes('cr-card w-full'):
-                with ui.row().classes('items-center gap-2 no-wrap'):
-                    H('<h3 style="margin:0">Watch list</h3>')
-                    info('Enrolled transformers and any other transformer on watch, most urgent first. The bar tick is the safe limit.')
+                with ui.row().classes('items-center justify-between w-full no-wrap'):
+                    H('<h3 style="margin:0">Load vs. safe limit · managed transformers</h3>')
+                    H(f'<div class="pa-legend"><span><i style="border-color:{LOAD_COLOR}"></i>load</span>'
+                      f'<span><i style="border-color:{GREY};border-top-style:dashed"></i>nameplate 95 %</span>'
+                      f'<span><i style="border-color:{AMBER}"></i>agent limit</span>'
+                      f'<span><i style="border-color:{AMBER};border-top-style:dashed"></i>proposed limit</span></div>')
+                with ui.element('div').classes('pa-charts').style('margin-top:8px'):
+                    chart_box = ui.element('div').classes('pa-contents')
+                    with ui.element('div').props('id=agent-weather'):
+                        with ui.element('div').classes('pa-tile-h'):
+                            H('<b>Weather · San Jose</b>')
+                            source = H('')
+                        weather_now = H('')
+                        weather = H('')
+                        with ui.row().classes('items-center gap-1 no-wrap').style('margin-top:2px'):
+                            attribution = ui.label('').classes('muted').style('font-size:10px')
+                            ui.link('open-meteo.com', 'https://open-meteo.com/', new_tab=True).style('font-size:10px')
+            with ui.element('div').classes('pa-grid2'):
+                with ui.element('div').classes('cr-card'):
+                    H('<h3>Ask GridBalance</h3>')
+                    with ui.row().classes('items-start gap-2 w-full no-wrap'):
+                        question = ui.input(placeholder='Why did the agent propose a lower limit?').props(
+                            'dense dark outlined counter maxlength=400 aria-label="Question for GridBalance"').classes('grow')
+                        ask_button = ui.button('Ask', icon='send', on_click=lambda: ask()).props('unelevated no-caps color=primary').style('min-height:40px')
+                    about = ui.select({'': 'About the whole grid'}, value='').props('dense dark outlined options-dense aria-label="Ask about"').classes('w-full')
+                    answer = ui.label('').classes('pa-answer').props('role=status aria-live=polite')
+                    answer.set_visibility(False)
+                    with ui.row().classes('pa-meta') as answer_meta:
+                        answer_source = ui.label('')
+                        with ui.icon('info_outline').classes('pa-i').props('tabindex=0 aria-label="About this answer"'):
+                            answer_tip = ui.tooltip('')
+                    answer_meta.set_visibility(False)
+                    question.on('keydown.enter', lambda: ask())
+                with ui.element('div').classes('cr-card'):
+                    with ui.row().classes('items-center justify-between w-full no-wrap'):
+                        H('<h3 style="margin:0">Shift handover</h3>')
+                        report_button = ui.button('Shift report', icon='summarize', on_click=lambda: make_report()).props('unelevated dense no-caps color=primary')
+                    report_hint = ui.label('Summary of this shift for the next operator.').classes('muted text-sm')
+                    report = ui.label('').classes('pa-answer').props('role=status aria-live=polite data-testid=shift-report')
+                    report.set_visibility(False)
+                    with ui.row().classes('pa-meta') as report_meta:
+                        report_when = ui.label('')
+                        with ui.icon('info_outline').classes('pa-i').props('tabindex=0 aria-label="About this report"'):
+                            report_tip = ui.tooltip('')
+                    report_meta.set_visibility(False)
+            with ui.expansion('Watch list').classes('w-full'):
                 watch = H('').classes('w-full')
                 rest = ui.label('').classes('muted text-xs')
                 with ui.expansion('All transformers').classes('pa-inline w-full'):
@@ -531,8 +833,33 @@ def register(planner):
                 ui.notify(f'Scenario not changed: {reply.error}', type='negative', position='bottom-right')
             else:
                 ui.notify('Heat wave on: the agent re-plans within a few seconds.' if value else 'Heat wave off.', position='bottom-right')
+                await fleet_heat(int(span) * 60 if value else 0)
             memo.pop('settings', None)
             await tick()
+
+        async def fleet_heat(seconds, retry=True):
+            """The fleet side of the heat wave: homes run AC on the managed transformers (0 ends it). One retry after the cooldown."""
+            fleet = persona_ui.SHARED.get('fleet')
+            if fleet is None or not getattr(fleet, 'fleet', None) or not getattr(fleet, 'fleet_token', None):
+                fleet_hint.set_text('Fleet control not configured: only the forecast changes.')
+                return
+            try:
+                await fleet.control('/inject', {'kind': 'heat_wave', 'seconds': int(seconds)})
+            except RuntimeError as exc:
+                text = str(exc)
+                if retry and (text.startswith('wait') or text.startswith('another')):
+                    delay = fleet.cooldown() + 1.0
+                    ui.notify(f'Fleet busy ({text}); retrying in {math.ceil(delay)} s.', type='warning', position='bottom-right')
+                    fleet_hint.set_text('Homes AC: retrying…')
+                    ui.timer(delay, lambda: fleet_heat(seconds, retry=False), once=True)
+                    return
+                ui.notify(f'Fleet heat not changed: {text}', type='warning', position='bottom-right')
+                fleet_hint.set_text('Homes AC: not changed.')
+            except Exception as exc:                  # HTTP error or timeout from the fleet: the forecast side still works
+                ui.notify(f'Fleet heat not changed: {type(exc).__name__}', type='warning', position='bottom-right')
+                fleet_hint.set_text('Homes AC: not changed.')
+            else:
+                fleet_hint.set_text(f'Homes run AC for {int(seconds) // 60} min.' if seconds else 'Homes back to normal load.')
 
         async def ask():
             text = (question.value or '').strip()
@@ -683,7 +1010,12 @@ def register(planner):
             weather_now.set_content(weather_now_html(w))
             weather.set_content(weather_html(w))
             attribution.set_text(w.get('attribution') or 'Weather data by Open-Meteo.com (CC BY 4.0)')
-            sources.set_content(sources_html(state.get('sources')))
+            loop.set_content(loop_html(state, throttled_count(persona_ui.SHARED.get('fleet'))))
+            sees.set_content(sees_html(state))
+            if changed(memo, 'splits', [(t.get('transformer_id'), t.get('split')) for t in state['transformers'] if t.get('managed')]):
+                splits.set_content(splits_html(state['transformers']))
+            if changed(memo, 'feed', [(p.get('plan_id'), p.get('status'), p.get('outcome'), p.get('approved_by')) for p in state['plans']]):
+                feed.set_content(feed_html(state['plans']))
             llm_state = state['llm']
             llm.set_content(f'<span class="pa-src"><span><span class="dot" style="background:{GREEN if llm_state.get("available") else AMBER}"></span>'
                             f'Explanations: {"AI" if llm_state.get("available") else "template"}</span></span>')

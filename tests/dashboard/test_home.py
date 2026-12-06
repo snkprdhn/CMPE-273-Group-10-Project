@@ -230,6 +230,8 @@ def test_tracker_html_and_status_lines():
     ('/overload', {'transformer': 'tx-003', 'seconds': 90, 'extra': 1}),
     ('/inject', {'kind': 'drop_everything', 'seconds': 30}),
     ('/inject', {'kind': 'duplicates', 'seconds': 2}),
+    ('/inject', {'kind': 'heat_wave', 'seconds': 10801}),
+    ('/inject', {'kind': 'cloud_cover', 'seconds': 0}),
     ('/knobs', {'late': 0.5, 'seconds': 30}),
     ('/inject', ['duplicates']),
 ])
@@ -241,6 +243,8 @@ def test_validate_control_rejects(path, body):
 def test_validate_control_accepts_the_calls_the_page_makes():
     assert hp.validate_control('/overload', {'transformer': 'tx-004', 'seconds': 90}) == ('/overload', {'transformer': 'tx-004', 'seconds': 90})
     assert hp.validate_control('/inject', {'kind': 'cloud_cover', 'seconds': 30})[0] == '/inject'
+    assert hp.validate_control('/inject', {'kind': 'heat_wave', 'seconds': 0})[1] == {'kind': 'heat_wave', 'seconds': 0}
+    assert hp.effects('heat_wave', {'hot_retry': True}, 0) == [('/inject', {'kind': 'heat_wave', 'seconds': 1800}, 'hot_at')]
 
 
 def test_global_lock_allows_one_use_case_at_a_time():
@@ -287,9 +291,10 @@ def test_heat_wave_end_to_end_with_fakes():
         assert ctx['reached'] == 2 and ctx['plan_status'] == 'PROPOSED' and ctx['tx'] == 'tx-003'
         assert await runner.approve('11111111-2222-4333-8444-555555555555') == (False, 'there is no proposal to approve here')
         assert await runner.boost('ev-003-01') == (False, 'there is no car to boost here')
-        assert data.calls == []                                              # no rush before the limit is lowered
+        assert data.calls[0][:2] == ('/inject', {'kind': 'heat_wave', 'seconds': 1800}) and ctx['hot_at']
+        assert len(data.calls) == 1                                          # no rush before the limit is lowered
         assert await runner.approve(ctx['plan_id']) == (True, '')
-        assert ctx['reached'] == 5 and data.calls[0][:2] == ('/overload', {'transformer': 'tx-003', 'seconds': 90})
+        assert ctx['reached'] == 5 and data.calls[1][:2] == ('/overload', {'transformer': 'tx-003', 'seconds': 90})
         assert await runner.approve(ctx['plan_id']) == (False, 'the plan is no longer waiting for approval')
         clock.t += 3
         data.actions = [action('h1', 'tx-003', 'COMMANDS_DISPATCHED', clock.t)]
@@ -639,7 +644,7 @@ def test_home_smoke_and_heat_wave_run(page, home_ui):
     page.on('pageerror', lambda e: errors.append(str(e)))
     page.set_viewport_size({'width': 1440, 'height': 900})
     page.goto(HOME_UI + '/home')
-    expect(page.get_by_text('Keeps neighborhood transformers within safe limits while every EV is still ready on time.')).to_be_visible()
+    expect(page.get_by_text('An AI grid agent that balances homes and EV chargers, acting through a fault-tolerant streaming pipeline.')).to_be_visible()
     expect(page.locator('#home-kpi-tx')).to_contain_text('25', timeout=15000)
     expect(page.locator('#home-kpi-devices')).to_contain_text('1,000')
     expect(page.locator('#home-kpi-plans')).to_contain_text('0')
@@ -658,18 +663,19 @@ def test_home_smoke_and_heat_wave_run(page, home_ui):
 
     page.set_viewport_size({'width': 1440, 'height': 900})
     card = page.locator('#case-heat_wave')
-    card.get_by_role('button', name='Run Heat-wave evening').click()
+    card.get_by_role('button', name='Run AI agent: heat wave').click()
     approve = card.get_by_role('button', name='Approve plan for tx-003 (80.8 %)')
     expect(approve).to_be_visible(timeout=10000)
     expect(page.locator('#case-rush').get_by_role('button', name='Run 6 PM EV rush')).to_be_disabled()
-    expect(page.locator('#case-rush')).to_contain_text('Waiting: "Heat-wave evening" is running.')
+    expect(page.locator('#case-rush')).to_contain_text('Waiting: "AI agent: heat wave" is running.')
     expect(card.locator('.cr-step.done')).to_have_count(2)
     card.scroll_into_view_if_needed()
     shoot(page, 'heatwave-1440')
     approve.click()
     expect(page.get_by_text('Plan approved.')).to_be_visible(timeout=5000)
-    expect(card.locator('.cr-step.done')).to_have_count(5, timeout=10000)
+    expect(card.locator('.cr-step.done')).to_have_count(5, timeout=20000)   # the rush waits out the 8 s control cooldown
     log = httpx.get(HOME_BACKEND + '/_log', trust_env=False).json()
+    assert any(r['path'] == '/inject' and '"heat_wave"' in r['body'] for r in log)
     assert any(r['path'] == '/overload' and '"tx-003"' in r['body'] and '90' in r['body'] for r in log)
     page.set_viewport_size({'width': 1920, 'height': 1080})
     card.scroll_into_view_if_needed()

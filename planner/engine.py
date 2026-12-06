@@ -6,17 +6,11 @@ receive outgoing plan events to publish. No I/O and no LLM here; control decisio
 from collections import deque
 from itertools import count
 from copy import deepcopy
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from uuid import uuid4
 
-from planner.common import ALL_TRANSFORMERS, DEFAULT_MANAGED, iso, parse
+from planner.common import ALL_TRANSFORMERS, DEFAULT_MANAGED, LOCAL, iso, parse
 from planner.rating import DEFAULTS, aging_hours, thresholds
-
-try:
-    from zoneinfo import ZoneInfo
-    LOCAL = ZoneInfo('America/Los_Angeles')
-except Exception:                                   # no tz database in the image: December offset
-    LOCAL = timezone(timedelta(hours=-8))
 
 SERIES_S, SERIES_KEEP_S = 15, 3600
 WEATHER_FACTOR, WEATHER_HOURS, WEATHER_VALID_S = 0.98, 3, 3 * 3600
@@ -39,6 +33,9 @@ EV_SHAPE = (0.95, 0.92, 0.90, 0.88, 0.88, 0.90, 0.92, 0.93, 0.92, 0.90, 0.90, 0.
 
 OPEN = ('PROPOSED', 'ACTIVE')
 
+# Capacity split: home AC load grows 4.5% per C above 24 C at the evening peak (illustrative, capped at x2).
+AC_BASE_C, AC_PER_C, AC_MAX = 24.0, 0.045, 2.0
+
 
 class NotFound(KeyError):
     pass
@@ -60,6 +57,30 @@ def shape_ratio(now, start, end):
     """Forecast scaling: highest shape value in the plan window relative to the current hour."""
     hours = {local_hour(t) for t in range(int(start), int(end), 900)} | {local_hour(now)}
     return max(EV_SHAPE[h] for h in hours) / EV_SHAPE[local_hour(now)]
+
+
+def capacity_split(obs, hourly, limit_pct):
+    """How the limit is shared between homes (with AC at the evening peak) and EV chargers; None without data.
+
+    Peak hour: the hottest hour of the forecast horizon (the heat-wave scenario only heats the hours it covers)."""
+    capacity, home = obs.get('capacity_kw'), obs.get('home_kw')
+    if not capacity or home is None or not hourly:
+        return None
+    ev, solar = obs.get('ev_kw') or 0.0, abs(obs.get('solar_kw') or 0.0)
+    peak = max(hourly, key=lambda h: h['temp_c'])
+    hour = local_hour(parse(peak['time']))
+    ac = min(AC_MAX, max(1.0, 1 + AC_PER_C * max(0.0, peak['temp_c'] - AC_BASE_C)))
+    limit_kw, home_peak = capacity * limit_pct / 100, home * ac
+    values = {'capacity_kw': capacity, 'limit_pct': limit_pct, 'limit_kw': limit_kw, 'home_kw': home, 'ev_kw': ev,
+              'solar_kw': solar, 'peak_hour': f'{hour:02d}:00', 'peak_temp_c': peak['temp_c'], 'ac_factor': ac,
+              'home_peak_kw': home_peak, 'ev_budget_kw': max(0.0, limit_kw - home_peak),
+              'headroom_kw': limit_kw - (home + ev - solar)}
+    return {k: round(v, 1) if isinstance(v, float) else v for k, v in values.items()}
+
+
+def split_sentence(split):
+    return (f"Homes need ~{split['home_peak_kw']:.0f} kW at {split['peak_hour']} ({split['peak_temp_c']:.0f} °C, "
+            f"AC x{split['ac_factor']:.1f}); EVs get {split['ev_budget_kw']:.0f} kW of the {split['limit_kw']:.0f} kW limit.")
 
 
 def risk(peak, critical):
@@ -166,7 +187,7 @@ class Engine:
     def _tx(self, tx):
         return {'transformer_id': tx, 'managed': tx in self.managed, 'capacity_kw': None, 'utilization_pct': None,
                 'peak_15m_pct': None, 'rating_factor': 1.0, 'limit_pct': DEFAULTS['critical_pct'], 'risk': 'UNKNOWN',
-                'active_plan_id': None, 'peak_since_plan_pct': None, 'series': []}
+                'active_plan_id': None, 'peak_since_plan_pct': None, 'series': [], 'split': None}
 
     def _refresh(self, tx):
         """Recompute limit, active plan and risk from the last observation and the plan in force.
@@ -200,6 +221,9 @@ class Engine:
             self.since[active['plan_id']] = util if seen is None else max(seen, util)
         self._refresh(tx)
         if tx in self.series:
+            ahead = (self.weather or {}).get('hourly') or []
+            derated = thresholds(min([h['rating_factor'] for h in ahead[:WEATHER_HOURS]] or [1.0]))['critical_pct']
+            state['split'] = capacity_split(obs, ahead, limit if active else derated)
             series = self.series[tx]
             if util is not None:
                 series.append([int(now * 1000), round(util, 2)])
@@ -279,10 +303,15 @@ class Engine:
             f"recovery {limits['recovery_pct']:g}% (defaults 80/95/75).",
             f'Estimated transformer aging avoided: {saved:.2f} h (IEEE C57.91 hot-spot model).',
         ]
+        split = capacity_split(obs, hourly, critical)
+        if split:
+            evidence.append(split_sentence(split))
         explanation = (f'GridBalance proposes a lower operating limit for {tx} because {reason}. Action would start '
                        f'throttling managed chargers at {critical:g}% instead of 95% for {minutes} minutes, keeping '
-                       f'the forecast peak of {without:.1f}% down to about {with_plan:.1f}%. Approving only makes '
-                       f'control more conservative; Action still applies it through its validated, fenced path.')
+                       f'the forecast peak of {without:.1f}% down to about {with_plan:.1f}%. '
+                       + (split_sentence(split) + ' ' if split else '') +
+                       'Approving only makes control more conservative; Action still applies it through its '
+                       'validated, fenced path.')
         return {
             'plan_id': self.new_id(), 'transformer_id': tx, 'kind': 'OPERATING_LIMIT', 'trigger': trigger,
             'status': 'PROPOSED', 'created_at': iso(now), 'valid_from': iso(start), 'valid_until': iso(end),
@@ -291,6 +320,7 @@ class Engine:
             'prediction': {'peak_without_pct': without, 'peak_with_pct': with_plan,
                            'aging_hours_saved': round(max(0.0, saved), 2)},
             'explanation': explanation, 'explanation_model': 'template', 'approved_by': None, 'outcome': None,
+            'split': split,
         }
 
     # Transitions -----------------------------------------------------------------------------------------------

@@ -36,7 +36,7 @@ def empty_state(error=UNAVAILABLE):
                 weather=dict(source=None, fetched_at=None, location=dict(name='San Jose, CA', lat=37.3352, lon=-121.8811),
                              attribution=ATTRIBUTION, hourly=[]),
                 transformers=[], plans=[], llm=dict(model=None, available=False, calls_today=0, daily_limit=0), sources={},
-                updated_at=None)
+                signals={}, updated_at=None)
 
 
 def valid_plan_id(plan_id):
@@ -98,6 +98,8 @@ def normalize_state(body):
     if not isinstance(state['sources'], dict):
         state['sources'] = {}
     state['sources'] = {k: v for k, v in state['sources'].items() if k in SOURCES and isinstance(v, dict)}
+    signals = state['signals'] if isinstance(state['signals'], dict) else {}
+    state['signals'] = {k: v for k, v in signals.items() if k in ('nws', 'caiso') and isinstance(v, dict)}
     state.update(available=True, error='')
     return state
 

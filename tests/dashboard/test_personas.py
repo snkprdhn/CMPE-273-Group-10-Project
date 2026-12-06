@@ -9,7 +9,8 @@ import httpx
 import pytest
 
 from dashboard import aging, geo, persona_ui
-from dashboard.agent_page import chart_option, limit_steps, live_outcome, risk_rows_html, watch_list, watch_summary, weather_html
+from dashboard.agent_page import (chart_option, feed_html, hot_step, limit_steps, live_outcome, loop_html, reserve_text, risk_rows_html, sees_html,
+                                  split_bar, splits_html, watch_list, watch_summary, weather_html)
 from dashboard.driver_page import (explanation, local_hhmm, next_ready_by, picker_groups, picker_html, ready_hint, ready_request,
                                    ring_svg)
 from dashboard.fakes import FakePlanner, FakeSessions, rating_factor
@@ -33,14 +34,14 @@ class Clock:
         return self.t
 
 
-STATE_KEYS = {'settings', 'weather', 'transformers', 'plans', 'llm', 'sources', 'updated_at'}
+STATE_KEYS = {'settings', 'weather', 'transformers', 'plans', 'llm', 'sources', 'signals', 'updated_at'}
 SETTINGS_KEYS = {'auto', 'scenario', 'scenario_until'}
-WEATHER_KEYS = {'source', 'fetched_at', 'location', 'attribution', 'hourly'}
+WEATHER_KEYS = {'source', 'fetched_at', 'label', 'location', 'attribution', 'hourly'}
 HOURLY_KEYS = {'time', 'temp_c', 'cloud_pct', 'rating_factor'}
 TX_KEYS = {'transformer_id', 'managed', 'capacity_kw', 'utilization_pct', 'peak_15m_pct', 'rating_factor', 'limit_pct', 'risk',
-           'active_plan_id', 'peak_since_plan_pct', 'series'}
+           'active_plan_id', 'peak_since_plan_pct', 'series', 'split'}
 PLAN_KEYS = {'plan_id', 'transformer_id', 'kind', 'trigger', 'status', 'created_at', 'valid_from', 'valid_until', 'rating_factor',
-             'ambient_temp_c', 'thresholds', 'evidence', 'prediction', 'explanation', 'explanation_model', 'approved_by', 'outcome'}
+             'ambient_temp_c', 'thresholds', 'evidence', 'prediction', 'explanation', 'explanation_model', 'approved_by', 'outcome', 'split'}
 LLM_KEYS = {'model', 'available', 'calls_today', 'daily_limit'}
 SESSION_KEYS = {'device_id', 'transformer_id', 'role', 'name', 'vehicle', 'battery_kwh', 'soc_pct', 'target_soc_pct', 'departure_time',
                 'rate_kw', 'max_rate_kw', 'commanded_rate_kw', 'throttled', 'protected', 'protected_reason', 'boost_until', 'status',
@@ -550,3 +551,28 @@ def test_normalize_state_keeps_documented_fields_and_drops_malformed_rows():
     assert state['available'] and state['transformers'] == [{'transformer_id': 'tx-001'}] and state['plans'] == [{'plan_id': 'p'}]
     assert 'extra' not in state and state['weather']['hourly'] == [] and state['llm']['available'] is False
 
+
+
+def test_agent_hub_renders_without_the_new_fields_and_draws_split_signals_and_feed():
+    bare = normalize_state(dict(transformers=[dict(transformer_id='tx-001', managed=True)], plans=[], settings={}))
+    assert bare['signals'] == {} and hot_step(bare) == 'sense'
+    assert 'no data' in sees_html(bare) and 'waiting for the agent' in splits_html(bare['transformers'])
+    assert split_bar(None) == '' and reserve_text({}) == '' and 'watching' in feed_html([])
+    assert loop_html(bare).count('data-step=') == 5
+    split = dict(capacity_kw=120, limit_pct=80.8, limit_kw=97.0, home_kw=40.0, ev_kw=30.0, solar_kw=6.0, peak_hour='18:00',
+                 peak_temp_c=40.0, ac_factor=1.72, home_peak_kw=68.8, ev_budget_kw=28.2, headroom_kw=10.0)
+    bar = split_bar(split)
+    assert 'Homes 69 kW' in bar and 'EVs 28 kW' in bar and 'limit 97 kW @ 18:00, 40 °C' in bar and 'class="ac"' in bar
+    assert reserve_text(split) == 'Reserve 69 kW for homes, cap EVs at 28 kW'
+    plan = dict(plan_id='p1', transformer_id='tx-003', trigger='WEATHER', status='RELEASED', created_at='2026-12-06T02:00:00Z',
+                valid_from='2026-12-06T02:01:00Z', approved_by='OPERATOR', thresholds=dict(critical_pct=80.8), split=split,
+                prediction=dict(peak_with_pct=80.8), outcome=dict(observed_peak_pct=79.0, held=True, observed_until='2026-12-06T02:11:00Z'))
+    feed = feed_html([plan])
+    assert feed.index('Released') < feed.index('Verified: peak 79 % (predicted 80.8 %)') < feed.index('Approved by operator') \
+        < feed.index('Forecast 40 °C at 18:00 → proposed limit 80.8 %')
+    state = dict(bare, plans=[plan], signals=dict(
+        nws=dict(status='stale', alerts=[dict(headline='<b>Heat</b>', severity='Severe')]),
+        caiso=dict(status='ok', demand_mw=30000.0, forecast_mw=32000.0, peak_forecast_mw=35000.0, co2_tph=5000.0)))
+    seen = sees_html(state)
+    assert '&lt;b&gt;Heat' in seen and '<b>Heat' not in seen and 'stale' in seen and '94 % of forecast' in seen
+    assert 'peak 79 % ✓' in loop_html(state) and hot_step(state) == 'sense'

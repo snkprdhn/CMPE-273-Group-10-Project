@@ -11,6 +11,7 @@ from planner.common import ALL_TRANSFORMERS, DEFAULT_MANAGED
 from planner.engine import Engine
 from planner.llm import DEFAULT_FALLBACK, DEFAULT_MODEL, LLM
 from planner.publisher import KafkaPublisher, LogPublisher
+from planner.signals import Signals
 from planner.sources import FixtureSource, PrometheusSource
 from planner.weather import WeatherClient
 
@@ -35,6 +36,7 @@ def build(args, env=os.environ):
         log.warning('PLANNER_TOKEN unset: using the fixture dev token (never use this outside local development)')
         token = DEV_TOKEN
     lat, lon = float(env.get('PLANNER_LAT', '37.3352')), float(env.get('PLANNER_LON', '-121.8811'))
+    signals = Signals(lat, lon, offline=args.fixture and not args.live_weather)
     if args.fixture:
         source = FixtureSource()
         weather = WeatherClient(lat, lon, offline=not args.live_weather)
@@ -47,7 +49,7 @@ def build(args, env=os.environ):
               env.get('PLANNER_FALLBACK_MODEL', DEFAULT_FALLBACK))
     if not llm.available():
         log.warning('OPENROUTER_API_KEY unset: explanations and answers use template text')
-    return create_app(Planner(Engine(managed(env)), source, weather, publisher, llm), token)
+    return create_app(Planner(Engine(managed(env)), source, weather, publisher, llm, signals=signals), token)
 
 
 def main(argv=None):
@@ -55,7 +57,7 @@ def main(argv=None):
     parser.add_argument('--host', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=8090)
     parser.add_argument('--fixture', action='store_true', help='synthetic loads, offline weather, log publisher')
-    parser.add_argument('--live-weather', action='store_true', help='with --fixture: call Open-Meteo')
+    parser.add_argument('--live-weather', action='store_true', help='with --fixture: call Open-Meteo, NWS and CAISO')
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s %(message)s', stream=sys.stderr)
     logging.getLogger('httpx').setLevel(logging.WARNING)

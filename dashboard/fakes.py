@@ -59,6 +59,28 @@ def capacity(name):
     return 120.0 if name in MANAGED else 90.0 + (int(name[-3:]) * 13) % 70
 
 
+def split(name, utilization, limit_pct, hourly):
+    """The planner's capacity split (docs/implementation/AGENT_CORE_PLAN.md) from the fixture load: homes 45 % of it."""
+    cap = capacity(name)
+    total = cap * utilization / 100
+    home, solar = round(0.45 * total, 1), round(0.05 * cap, 1)
+    temp = max((r['temp_c'] for r in hourly), default=13.0)
+    ac = round(min(2.0, max(1.0, 1 + 0.045 * (temp - 24))), 2)
+    limit_kw, home_peak = round(cap * limit_pct / 100, 1), round(home * ac, 1)
+    return dict(capacity_kw=cap, limit_pct=limit_pct, limit_kw=limit_kw, home_kw=home, ev_kw=round(total - home, 1), solar_kw=solar,
+                peak_hour='18:00', peak_temp_c=temp, ac_factor=ac, home_peak_kw=home_peak,
+                ev_budget_kw=round(max(0.0, limit_kw - home_peak), 1), headroom_kw=round(limit_kw - total + solar, 1))
+
+
+def signals(now, heat):
+    """Static NWS and CAISO values like the planner's offline mode (status 'fixture'), with a heat alert in the scenario."""
+    alerts = [dict(event='Excessive Heat Warning', headline='Excessive Heat Warning until 8 PM PDT for the Santa Clara Valley',
+                   severity='Severe', ends=stamp(now + 3 * 3600))] if heat else []
+    return dict(nws=dict(status='fixture', fetched_at=stamp(now - 120), alerts=alerts),
+                caiso=dict(status='fixture', fetched_at=stamp(now - 120), time=stamp(now - 300), demand_mw=44120.0 if heat else 27450.0,
+                           forecast_mw=45300.0 if heat else 27900.0, peak_forecast_mw=52061.0 if heat else 31200.0, co2_tph=6100.0 if heat else 4380.0))
+
+
 def raw_utilization(name, t):
     """The load a transformer would carry without a plan, in % of nameplate. Smooth, deterministic, lively."""
     base = BASE.get(name, 38.0 + (int(name[-3:]) * 17) % 47)
@@ -100,7 +122,7 @@ class FakePlanner:
                     ambient_temp_c=ambient, thresholds=thresholds, evidence=evidence,
                     prediction=dict(peak_without_pct=round(peak_without, 1), peak_with_pct=thresholds['critical_pct'],
                                     aging_hours_saved=round(saved, 2)),
-                    explanation=reason, explanation_model='template', approved_by=None, outcome=None)
+                    explanation=reason, explanation_model='template', approved_by=None, outcome=None, split=None)
         plan['_active'] = None
         plan['_until'] = valid_until
         self.plans[plan_id] = plan
@@ -170,6 +192,7 @@ class FakePlanner:
                         '(1.5 % less per °C above 30 °C, IEEE C57.91)',
                         f'{name} peaked at {peak:.1f} % in the last 15 minutes, above its heat-adjusted limit of {95 * f:.1f} %',
                         'Evening EV charging is still rising on this feeder'], peak_without=peak + 4)
+                    plan['split'] = split(name, self.utilization(name, now), plan['thresholds']['critical_pct'], weather)
                     if self.auto:
                         self._activate(plan, 'AUTO')
         for plan in self.plans.values():
@@ -210,18 +233,21 @@ class FakePlanner:
                 peak_15m_pct=round(peak, 1), rating_factor=f_now,
                 limit_pct=active['thresholds']['critical_pct'] if active else DEFAULTS['critical_pct'], risk=risk,
                 active_plan_id=active['plan_id'] if active else None, peak_since_plan_pct=since,
+                split=split(name, self.utilization(name, now), active['thresholds']['critical_pct'] if active else round(95 * f_now, 1), weather)
+                if managed else None,
                 series=[[int((end - STEP * k) * 1000), self.utilization(name, end - STEP * k)] for k in range(SERIES_POINTS - 1, -1, -1)] if managed else []))
         heat = self.scenario == 'heat_wave'
         return dict(
             settings=dict(auto=self.auto, scenario=self.scenario, scenario_until=stamp(self.scenario_until)),
             weather=dict(source='scenario' if heat else 'climatology', fetched_at=None,
+                         label='Heat-wave scenario (40 °C)' if heat else None,
                          location=dict(name='San Jose, CA', lat=37.3352, lon=-121.8811), attribution=ATTRIBUTION, hourly=weather),
             transformers=rows, plans=[self._public(self.plans[i]) for i in self.order[:20]],
             llm=dict(model=LLM_MODEL, available=False, calls_today=0, daily_limit=500),
             sources=dict(prometheus=dict(status='ok', last_ok=stamp(now)),
                          weather=dict(status='scenario' if heat else 'fallback', source='scenario' if heat else 'climatology'),
                          kafka=dict(status='log', last_ok=None)),
-            updated_at=stamp(now))
+            signals=signals(now, heat), updated_at=stamp(now))
 
     # ---- PlannerClient interface -------------------------------------------------------------------------------
     async def state(self):

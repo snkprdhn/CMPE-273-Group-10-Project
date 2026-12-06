@@ -27,7 +27,9 @@ MAX_REPORT = 1500
 
 EXPLAIN_SYSTEM = (
     'You explain GridBalance planner proposals to a grid operator. Use only the JSON plan data in the user message. '
-    'In at most three short sentences say why the plan is proposed and what it changes. Do not invent numbers. '
+    'In at most three short sentences say why the plan is proposed and what it changes. If a split is given, one of '
+    'them says how the limit is shared: homes at the evening peak (with AC) first, EV chargers get the rest. '
+    'Do not invent numbers. '
     'Plain text only, no Markdown.')
 ASK_SYSTEM = (
     'You are the GridBalance planner assistant. Answer only from the GridBalance state and plan JSON in the user '
@@ -148,7 +150,7 @@ class LLM:
 
 def plan_context(plan):
     keys = ('plan_id', 'transformer_id', 'trigger', 'status', 'valid_from', 'valid_until', 'rating_factor',
-            'ambient_temp_c', 'thresholds', 'evidence', 'prediction', 'approved_by', 'outcome')
+            'ambient_temp_c', 'thresholds', 'evidence', 'prediction', 'approved_by', 'outcome', 'split')
     return {k: plan.get(k) for k in keys}
 
 

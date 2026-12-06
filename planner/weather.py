@@ -3,12 +3,13 @@
 Fallback order: fresh Open-Meteo data, then the last good response ('cache'), then a fixed December
 climatology (13 C, 50% cloud). The heat-wave scenario overrides temperature to 40 C until it ends.
 """
+from datetime import datetime
 import logging
 import math
 
 import httpx
 
-from planner.common import iso, parse
+from planner.common import LOCAL, iso, parse
 from planner.rating import rating_factor
 
 URL = 'https://api.open-meteo.com/v1/forecast'
@@ -20,6 +21,10 @@ TIMEOUT_S = 5.0
 HOURS = 6
 CLIMATOLOGY = (13.0, 50.0)
 HEAT_WAVE_C = 40.0
+ARCHIVE_URL = 'https://archive-api.open-meteo.com/v1/archive'
+REPLAY_DAY = '2022-09-06'          # CAISO all-time peak demand day
+REPLAY_LABEL = 'Replay of 6 Sep 2022, San Jose (CAISO all-time peak day)'
+FALLBACK_LABEL = f'Heat-wave scenario ({HEAT_WAVE_C:g} °C)'
 
 log = logging.getLogger('planner.weather')
 
@@ -41,12 +46,37 @@ def parse_forecast(data):
     return [(parse(t), _number(temp, -60, 70), _number(cloud, 0, 100)) for t, temp, cloud in zip(times, temps, clouds)]
 
 
+def parse_replay(data):
+    """Archive JSON (local times) -> {local hour: (temp_c, cloud_pct)} for all 24 hours of REPLAY_DAY."""
+    hourly = data['hourly']
+    rows = zip(hourly['time'], hourly['temperature_2m'], hourly['cloud_cover'], strict=True)
+    day = {int(t[11:13]): (_number(temp, -60, 70), _number(cloud, 0, 100)) for t, temp, cloud in rows
+           if t.startswith(REPLAY_DAY)}
+    if set(day) != set(range(24)):
+        raise ValueError('replay day incomplete')
+    return day
+
+
 class WeatherClient:
     def __init__(self, lat, lon, http=None, offline=False):
         self.lat, self.lon, self.offline = float(lat), float(lon), offline
         self.http = http if http is not None else httpx.Client(timeout=TIMEOUT_S)
         self.good = None          # (fetched_at, rows) of the last successful fetch
         self.retry_at = 0.0
+        self.replay, self.replay_retry_at = None, 0.0   # archive day, kept forever once fetched
+
+    def _replay(self, now):
+        if self.replay is None and not self.offline and now >= self.replay_retry_at:
+            params = {'latitude': self.lat, 'longitude': self.lon, 'start_date': REPLAY_DAY, 'end_date': REPLAY_DAY,
+                      'hourly': 'temperature_2m,cloud_cover', 'timezone': 'America/Los_Angeles'}
+            try:
+                response = self.http.get(ARCHIVE_URL, params=params, timeout=TIMEOUT_S)
+                response.raise_for_status()
+                self.replay = parse_replay(response.json())
+            except (httpx.HTTPError, ValueError, KeyError, TypeError) as error:
+                self.replay_retry_at = now + RETRY_S
+                log.warning('Open-Meteo archive unavailable (%s); heat wave uses %g C', type(error).__name__, HEAT_WAVE_C)
+        return self.replay
 
     def _fetch(self, now):
         params = {'latitude': self.lat, 'longitude': self.lon, 'hourly': 'temperature_2m,cloud_cover',
@@ -73,10 +103,15 @@ class WeatherClient:
         else:
             source, fetched_at = 'climatology', None
             rows = [(hour + 3600 * n, *CLIMATOLOGY) for n in range(HOURS)]
+        label = None
         if scenario == 'heat_wave' and scenario_until is not None and now < scenario_until:
-            source = 'scenario'
-            rows = [(t, HEAT_WAVE_C if t < scenario_until else temp, cloud) for t, temp, cloud in rows]
-        return {
+            source, replay = 'scenario', self._replay(now)
+            label = REPLAY_LABEL if replay else FALLBACK_LABEL
+            hot = (lambda t, cloud: replay[datetime.fromtimestamp(t, LOCAL).hour]) if replay else (
+                lambda t, cloud: (HEAT_WAVE_C, cloud))
+            rows = [(t, *(hot(t, cloud) if t < scenario_until else (temp, cloud))) for t, temp, cloud in rows]
+        extra = {'label': label} if label else {}
+        return extra | {
             'source': source, 'fetched_at': fetched_at,
             'location': {'name': LOCATION_NAME, 'lat': self.lat, 'lon': self.lon},
             'attribution': ATTRIBUTION,

@@ -24,7 +24,7 @@ def chart_option(locator, path):
 
 def propose_heat_wave_plan(page):
     page.goto(UI + '/agent')
-    page.get_by_text('Heat-wave scenario (40 °C)').click()
+    page.get_by_text('Heat-wave scenario', exact=True).click()
     page.wait_for_timeout(1500)                    # the switch posts the setting; the proposal is checked on /live
 
 

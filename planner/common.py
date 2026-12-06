@@ -1,5 +1,11 @@
 """Shared constants and UTC timestamp helpers."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+
+try:
+    from zoneinfo import ZoneInfo
+    LOCAL = ZoneInfo('America/Los_Angeles')
+except Exception:                                   # no tz database in the image: December offset
+    LOCAL = timezone(timedelta(hours=-8))
 
 ALL_TRANSFORMERS = tuple(f'tx-{n:03d}' for n in range(1, 26))
 DEFAULT_MANAGED = ALL_TRANSFORMERS[:5]

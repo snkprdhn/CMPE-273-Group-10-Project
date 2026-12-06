@@ -30,6 +30,7 @@ RUSH_TX, DEPOT_TX = 'tx-003', 'tx-004'
 RUSH_SECONDS = 90
 BURST_SECONDS = 30
 HEAT_MINUTES = 30
+HEAT_INJECT = {'kind': 'heat_wave', 'seconds': HEAT_MINUTES * 60}   # home AC on tx-001..005, ends with the scenario
 DUP_GAP = 9.0                 # FleetData.control refuses two controls within 8 s; the dock asks for at least 3 s
 HOLD_POLLS = 15               # ticks to wait for a new Action saga before adopting one already holding the transformer
 SLACK = 3.0                   # seconds of clock skew allowed when matching an action to the rush that caused it
@@ -46,8 +47,8 @@ DRILLS = {'broker': 'Kafka broker', 'action': 'Action service'}
 
 SCENARIOS = {
     'heat_wave': dict(
-        title='Heat-wave evening', persona='Operator + agent', icon='monitor_heart', timeout=300,
-        line='A 40 °C evening lowers what a transformer can carry.',
+        title='AI agent: heat wave', persona='Operator + agent', icon='smart_toy', timeout=300,
+        line='Agent reads the forecast, reserves capacity for homes, throttles EVs early.',
         problem='A 40 °C evening cuts how much load a transformer can carry safely, just as everyone plugs in after work.',
         does='The agent reads the forecast, derates the transformer (IEEE C57.91, 1.5 % per °C above 30 °C) and proposes a '
              'lower operating limit. Once you approve, the next EV rush is throttled at that lower limit.',
@@ -244,7 +245,8 @@ def validate_control(path, body):
         if set(body) != {'transformer', 'seconds'} or body['transformer'] not in MANAGED or not 30 <= seconds <= 180:
             raise ValueError('an EV rush needs a managed transformer and 30 to 180 s')
     elif path == '/inject':
-        if set(body) != {'kind', 'seconds'} or body['kind'] not in ('out_of_order', 'duplicates', 'cloud_cover') or not 5 <= seconds <= 300:
+        if set(body) != {'kind', 'seconds'} or body['kind'] not in ('out_of_order', 'duplicates', 'cloud_cover', 'heat_wave') \
+                or not (0 <= seconds <= 10800 if body['kind'] == 'heat_wave' else 5 <= seconds <= 300):
             raise ValueError('unknown injection')
     else:
         raise ValueError('unknown control')
@@ -523,6 +525,8 @@ def effects(kind, ctx, now):
     """Fleet controls the run should send now, as (path, body, context key set on success)."""
     if ctx.get('retry_at', 0) > now or ctx.get('blocked'):
         return []
+    if kind == 'heat_wave' and ctx.get('hot_retry') and not ctx.get('hot_at'):
+        return [('/inject', dict(HEAT_INJECT), 'hot_at')]
     if kind == 'heat_wave' and ctx.get('reached', 0) >= 4 and not ctx.get('overload_at') and ctx.get('tx') in MANAGED:
         return [('/overload', {'transformer': ctx['tx'], 'seconds': RUSH_SECONDS}, 'overload_at')]
     if kind == 'messy' and ctx.get('ooo_at') and not ctx.get('dup_at') and now - ctx['ooo_at'] >= DUP_GAP:
@@ -735,7 +739,7 @@ class Runner:
             await self.data.control(path, body)
         except Exception as exc:
             text = control_error(exc)
-            return False, text, text == COOLDOWN
+            return False, text, text.startswith('wait ') and text.endswith(' between controls')   # FleetData says 'wait N s ...'
         return True, '', False
 
     def update(self, run, changes):
@@ -757,7 +761,8 @@ class Runner:
             reply = await self.planner.settings(scenario='heat_wave', scenario_minutes=HEAT_MINUTES)
             if not reply.ok:
                 return fail(reply.error or 'agent unavailable')
-            self.update(run, dict(heat_at=now))
+            ok, _, cooldown = await self.control('/inject', dict(HEAT_INJECT))   # effects() retries a cooldown; other errors skip the heat
+            self.update(run, dict(heat_at=now, **({'hot_at': self.clock()} if ok else {'hot_retry': True, 'retry_at': now + 3} if cooldown else {})))
         elif kind in ('rush', 'depot'):
             ok, error, _ = await self.control('/overload', {'transformer': RUSH_TX if kind == 'rush' else DEPOT_TX, 'seconds': RUSH_SECONDS})
             if not ok:
@@ -932,7 +937,7 @@ def register(planner, sessions, fleet_data, chaos=None):
         with ui.column().classes('hm-wrap'):
             with ui.element('section').classes('hm-hero'):
                 H('<h1>Grid<span>Balance</span></h1>'
-                  '<div class="hm-tag">Keeps neighborhood transformers within safe limits while every EV is still ready on time.</div>')
+                  '<div class="hm-tag">An AI grid agent that balances homes and EV chargers, acting through a fault-tolerant streaming pipeline.</div>')
                 H('<div class="hm-heroline"><div class="hm-cta"><a class="main" href="#use-cases">Run a use case ↓</a><a href="/live">Open Live</a></div>'
                   '<nav class="hm-personas" aria-label="Who uses it">' + ''.join(
                       f'<a class="hm-persona" href="{href}" title="{escape(text)}"><span class="material-icons">{icon}</span>{escape(name)}</a>'

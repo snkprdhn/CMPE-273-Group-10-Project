@@ -20,6 +20,7 @@ from planner.common import iso, parse
 from planner.engine import Conflict, NotFound
 from planner.events import build
 from planner.publisher import PublishError
+from planner.signals import Signals
 from planner.sources import SourceError
 
 LOOP_S = 15
@@ -31,8 +32,9 @@ class Planner:
     """Runs the engine against real or fixture inputs. Engine calls are short and serialized by `lock`;
     publishes are serialized by `publish_lock` so approved/released events keep their order."""
 
-    def __init__(self, engine, source, weather, publisher, llm, clock=time.time):
+    def __init__(self, engine, source, weather, publisher, llm, clock=time.time, signals=None):
         self.engine, self.source, self.weather, self.publisher, self.llm = engine, source, weather, publisher, llm
+        self.signals = signals if signals is not None else Signals(weather.lat, weather.lon, offline=True)
         self.clock = clock
         self.lock, self.publish_lock = threading.Lock(), threading.Lock()
         self.retry = []                    # release events waiting for Kafka, dropped after valid_until
@@ -55,6 +57,7 @@ class Planner:
             observations = {}        # every transformer reads UNKNOWN and no plan is proposed without load data
             self.prometheus = dict(self.prometheus, status='unavailable')
         weather = self.weather.forecast(now, scenario, until)
+        self.signals.refresh(now)          # no-op while the 10-minute cache is fresh
         with self.lock:
             before = set(self.engine.plans)
             events = self.engine.step(now, observations, weather)
@@ -111,7 +114,8 @@ class Planner:
         with self.lock:
             state = self.engine.state()
         updated = state.pop('updated_at')
-        return state | {'llm': self.llm.info(), 'sources': self.sources(state['weather']), 'updated_at': updated}
+        return state | {'llm': self.llm.info(), 'sources': self.sources(state['weather']),
+                        'signals': self.signals.state(), 'updated_at': updated}
 
     def report(self):
         """Shift handover: deterministic facts, written up by the model or by the template."""

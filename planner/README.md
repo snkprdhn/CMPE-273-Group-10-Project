@@ -10,6 +10,7 @@ the thresholds through its versioned policy. The spec is [product direction](../
 |---|---|
 | `rating.py` | Rating factor, derated thresholds, IEEE C57.91 hot-spot aging |
 | `weather.py` | Open-Meteo client: 5 s timeout, 15 min cache, then last good (`cache`), then climatology 13 °C / 50% |
+| `signals.py` | NWS active alerts and CAISO Today's Outlook (demand, day-ahead forecast, CO2): keyless, 5 s timeout, 10 min cache, `stale` on failure, `fixture` offline |
 | `sources.py` | `PrometheusSource` (same `grid_business_kw` series as the control room) and a deterministic `FixtureSource` |
 | `engine.py` | Pure, clock-injected loop: risk, triggers, prediction, transitions, expiry, verification, shift-report facts |
 | `events.py` | `grid.plan.v1` envelopes validated against `schemas/v1/bundle.json` plus the domain rules |
@@ -93,6 +94,13 @@ Behavior details that the shapes do not show:
   same facts when the model is unavailable.
 - The forecast peak scales the measured 15-minute peak by `EV_SHAPE` in `engine.py`, an illustrative residential
   evening EV load shape (not measured data). Aging hours saved use a flat profile at the peaks with and without plan.
+- Heat-wave scenario: each forecast row before the scenario end takes the 6 Sep 2022 San Jose archive temperature
+  and cloud cover for its local hour (fetched once, kept in memory; `weather.label` names the replay). Without the
+  archive (offline or failed) it uses 40 C and the label `Heat-wave scenario (40 °C)`.
+- `transformers[i].split` (managed only) and `plans[i].split` (frozen at proposal; plus one evidence line): homes
+  (smart meters), EVs and solar kW now; the evening peak hour 17-21 with the hottest forecast (18:00 at the hottest
+  forecast temperature if no evening hour is in the 6 h forecast); AC factor `clamp(1 + 0.045 (T - 24), 1, 2)`;
+  EV budget = limit kW (active plan's critical, else derated from the next 3 h) - homes at the peak. Illustrative model.
 - Verification samples utilization every cycle for 10 min after activation (or until release/expiry);
   `held` means the observed peak stayed within the plan's critical limit + 3 points.
 

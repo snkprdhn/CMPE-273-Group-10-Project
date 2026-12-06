@@ -77,7 +77,8 @@ def test_state_shape_matches_the_doc(ready):
     response = client.get('/api/state', headers=AUTH)
     assert response.status_code == 200
     state = response.json()
-    assert set(state) == {'settings', 'weather', 'transformers', 'plans', 'llm', 'sources', 'updated_at'}
+    assert set(state) == {'settings', 'weather', 'transformers', 'plans', 'llm', 'sources', 'signals', 'updated_at'}
+    assert {k: v['status'] for k, v in state['signals'].items()} == {'nws': 'fixture', 'caiso': 'fixture'}
     assert state['sources'] == {'prometheus': {'status': 'ok', 'last_ok': '2026-12-06T22:00:00Z'},
                                 'weather': {'status': 'fallback', 'source': 'climatology'},
                                 'kafka': {'status': 'log', 'last_ok': None}}
@@ -90,14 +91,15 @@ def test_state_shape_matches_the_doc(ready):
     assert [t['transformer_id'] for t in state['transformers']] == list(ALL_TRANSFORMERS)
     for tx in state['transformers']:
         assert set(tx) == {'transformer_id', 'managed', 'capacity_kw', 'utilization_pct', 'peak_15m_pct', 'rating_factor',
-                           'limit_pct', 'risk', 'active_plan_id', 'peak_since_plan_pct', 'series'}
+                           'limit_pct', 'risk', 'active_plan_id', 'peak_since_plan_pct', 'series', 'split'}
+        assert (tx['split'] is not None) is tx['managed']
         assert tx['risk'] in ('OK', 'WATCH', 'AT_RISK', 'PROTECTED', 'UNKNOWN') and tx['peak_since_plan_pct'] is None and tx['managed'] is (tx['transformer_id'] in ALL_TRANSFORMERS[:5])
         assert (len(tx['series']) == 1) is tx['managed']
     assert 1 <= len(state['plans']) <= 20
     for plan in state['plans']:
         assert set(plan) == {'plan_id', 'transformer_id', 'kind', 'trigger', 'status', 'created_at', 'valid_from',
                              'valid_until', 'rating_factor', 'ambient_temp_c', 'thresholds', 'evidence', 'prediction',
-                             'explanation', 'explanation_model', 'approved_by', 'outcome'}
+                             'explanation', 'explanation_model', 'approved_by', 'outcome', 'split'}
         assert set(plan['thresholds']) == {'warning_pct', 'critical_pct', 'recovery_pct'}
         assert set(plan['prediction']) == {'peak_without_pct', 'peak_with_pct', 'aging_hours_saved'}
     assert state['llm'] == {'model': 'google/gemini-2.5-flash-lite', 'available': False, 'calls_today': 0, 'daily_limit': 500}
@@ -302,17 +304,20 @@ def test_prometheus_source_reads_the_dashboard_series():
     def handler(request):
         query = request.url.params['query']
         queries.append(query)
-        value = {'capacity_kw': '111.9', 'utilization_pct': '80.5', 'peak_15m_pct': '101.2', 'critical_windows': '7'}
+        value = {'capacity_kw': '111.9', 'utilization_pct': '80.5', 'peak_15m_pct': '101.2', 'critical_windows': '7',
+                 'home_kw': '40', 'ev_kw': '55', 'solar_kw': '5'}
         field = ('critical_windows' if 'count_over_time' in query else 'peak_15m_pct' if 'max_over_time' in query
-                 else 'utilization_pct' if query.startswith('100 *') else 'capacity_kw')
+                 else 'utilization_pct' if query.startswith('100 *') else 'home_kw' if 'meter_demand' in query
+                 else 'ev_kw' if 'ev_demand' in query else 'solar_kw' if 'solar' in query else 'capacity_kw')
         result = [{'metric': {'transformer': 'tx-003'}, 'value': [T0, value[field]]},
                   {'metric': {'transformer': 'tx-999'}, 'value': [T0, '1']},
                   {'metric': {'transformer': 'tx-004'}, 'value': [T0, 'NaN']}]
         return httpx.Response(200, json={'status': 'success', 'data': {'resultType': 'vector', 'result': result}})
     source = PrometheusSource('http://prom:9090/', http=httpx.Client(transport=httpx.MockTransport(handler)))
     obs = source.observe(T0)
-    assert obs == {'tx-003': {'capacity_kw': 111.9, 'utilization_pct': 80.5, 'peak_15m_pct': 101.2, 'critical_windows': 7}}
-    assert all('grid_business_kw{signal="net_load_kw",exported_job!~"projection.*"}' in q for q in queries[1:])
+    assert obs == {'tx-003': {'capacity_kw': 111.9, 'utilization_pct': 80.5, 'peak_15m_pct': 101.2, 'critical_windows': 7,
+                              'home_kw': 40.0, 'ev_kw': 55.0, 'solar_kw': 5.0}}
+    assert all('grid_business_kw{signal="net_load_kw",exported_job!~"projection.*"}' in q for q in queries[1:4])
     assert '[15m:15s]' in queries[2] and '>= 95)[15m:5s]' in queries[3]
     down = PrometheusSource('http://prom:9090', http=httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(502))))
     with pytest.raises(SourceError):

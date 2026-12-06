@@ -25,10 +25,15 @@ def test_agent_shows_weather_charts_watch_list_map_and_qr(page):
     page.set_viewport_size({'width': 1440, 'height': 900})
     page.goto(UI + '/agent')
     expect(page.get_by_text('Weather data by Open-Meteo.com (CC BY 4.0)')).to_be_visible(timeout=10000)
-    expect(page.get_by_text('December climatology (fallback)')).to_be_visible()
+    expect(page.locator('#agent-weather').get_by_text('December climatology (fallback)')).to_be_visible()
     expect(page.locator('.pa-wx > div')).to_have_count(6)
     expect(page.locator('.pa-charts .nicegui-echart')).to_have_count(5)
     expect(page.get_by_text('Load vs. safe limit', exact=False).first).to_be_visible()
+    expect(page.locator('.ag-loop .ag-step')).to_have_count(5)
+    expect(page.locator('.ag-sees .ag-sig')).to_have_count(3)
+    expect(page.locator('.ag-split-row .ag-split-bar')).to_have_count(5)
+    expect(page.locator('.ag-sees')).to_contain_text('No active alerts')
+    page.get_by_text('Watch list', exact=True).click()
     rows = page.locator('.pa-watch tr[data-tx]')
     expect(rows.first).to_be_visible()
     assert 5 <= rows.count() <= 8
@@ -51,11 +56,14 @@ def test_agent_shows_weather_charts_watch_list_map_and_qr(page):
 def test_heat_wave_proposal_is_pinned_on_agent_and_reaches_the_live_banner(page):
     page.set_viewport_size({'width': 1440, 'height': 900})
     page.goto(UI + '/agent')
-    page.get_by_text('Heat-wave scenario (40 °C)').click()
+    page.get_by_text('Heat-wave scenario', exact=True).click()
     card = page.locator('.pa-needs')
     expect(card).to_contain_text('Needs your decision', timeout=10000)
     expect(card).to_contain_text('Heat forecast')
     expect(card).to_contain_text('80.8 %')
+    expect(card).to_contain_text('Reserve')
+    expect(page.locator('.ag-step.hot')).to_have_attribute('data-step', 'plan')
+    expect(page.locator('.ag-feed')).to_contain_text('proposed limit 80.8 %')
     approve = card.get_by_role('button', name='Approve')
     expect(approve).to_be_visible()
     assert approve.bounding_box()['y'] + approve.bounding_box()['height'] <= 900        # above the fold at 1440x900
@@ -84,7 +92,7 @@ def test_ask_answer_and_shift_report_are_plain_text(page):
     box = page.get_by_label('Question for GridBalance')
     box.fill('<b>why</b> is tx-003 watched?')
     page.get_by_role('button', name='Ask').click()
-    answer = page.locator('.pa-answer').last
+    answer = page.locator('.pa-answer').first
     expect(answer).to_contain_text('Template answer', timeout=5000)
     expect(page.get_by_text('Template text', exact=True).last).to_be_visible()
     assert answer.locator('b').count() == 0

@@ -19,8 +19,8 @@ QR_URL = 'https://smart-grid-ev-review-9e9.denmarkeast.cloudapp.azure.com/driver
 QR_PATH = f'{STATIC_URL}/driver-qr.svg'
 POLL_SECONDS = 3.0
 STALE_SECONDS = 15.0          # a page that has not refreshed for this long shows an amber indicator
-NAV = (('Live', '/live'), ('Agent', '/agent'), ('Fleet', '/fleet'), ('Driver', '/driver'), ('Impact', '/impact'))
-TABS = (('Home', '/home'),) + NAV
+NAV = (('Agent', '/agent'), ('Live', '/live'), ('Fleet', '/fleet'), ('Driver', '/driver'), ('Impact', '/impact'))
+TABS = (('Home', '/home'),) + NAV          # the agent right after Home: it is the core component
 TAB_ALIASES = {'Use cases': 'Home'}          # home_page.py still names its tab 'Use cases'
 SHARED = {}                   # set by register(): lets one page reuse another page's client without changing app.py
 
@@ -83,6 +83,9 @@ CSS = '''
 .cr .pa-tabs a.pa-tab { color:#a1a1aa; text-decoration:none; padding:5px 12px; border-radius:7px; font-size:14px; font-weight:600; white-space:nowrap; line-height:20px; }
 .cr .pa-tabs a.pa-tab:hover { color:#fafafa; background:#1f1f23; }
 .cr .pa-tabs a.pa-tab.on { color:#fafafa; background:#27272a; box-shadow:inset 0 0 0 1px #3f3f46; }
+.cr .pa-tabs a.pa-tab.agent { color:#7dd3fc; }
+.cr .pa-tabs a.pa-tab.agent::before { content:'✦'; margin-right:5px; color:#38bdf8; }
+.cr .pa-tabs a.pa-tab.agent.on { background:#0c4a6e; box-shadow:inset 0 0 0 1px #38bdf8; color:#fafafa; }
 .cr .pa-head a.pa-ext { color:#a1a1aa; text-decoration:none; font-size:14px; white-space:nowrap; }
 .cr .pa-head a.pa-ext:hover { color:#fafafa; }
 .pa-live { font-size:13px; color:#a1a1aa; white-space:nowrap; font-variant-numeric:tabular-nums; }
@@ -125,6 +128,8 @@ def nav(active: str):
     with ui.element('nav').classes('pa-tabs').props('aria-label="Pages"'):
         for label, path in TABS:
             link = ui.link(label, path).classes('pa-tab')
+            if path == '/agent':
+                link.classes('agent').props(f'aria-label="{label}"')          # the ::before spark stays out of its name
             if label == active:
                 link.classes('on').props('aria-current=page')
 

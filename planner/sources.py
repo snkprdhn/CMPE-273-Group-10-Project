@@ -1,6 +1,7 @@
 """Per-transformer observations: utilization now, 15-minute peak and critical-window count.
 
-Each source returns {transformer_id: {'capacity_kw', 'utilization_pct', 'peak_15m_pct', 'critical_windows'}}.
+Each source returns {transformer_id: {'capacity_kw', 'utilization_pct', 'peak_15m_pct', 'critical_windows',
+'home_kw', 'ev_kw', 'solar_kw'}} (home = smart-meter demand, solar = positive kW generated).
 """
 import logging
 import math
@@ -14,14 +15,18 @@ CRITICAL_PCT = 95.0       # PATTERN counts windows at or above the default criti
 
 # Same live series as the control room (dashboard/fleet_data.py): drop the projection's stale re-export.
 LIVE = 'exported_job!~"projection.*"'
-NET = f'max by (transformer) (grid_business_kw{{signal="net_load_kw",{LIVE}}})'
-CAPACITY = f'max by (transformer) (grid_business_kw{{signal="capacity_kw",{LIVE}}})'
+SERIES = 'max by (transformer) (grid_business_kw{{signal="{}",%s}})' % LIVE
+NET = SERIES.format('net_load_kw')
+CAPACITY = SERIES.format('capacity_kw')
 UTILIZATION = f'100 * {NET} / {CAPACITY}'
 QUERIES = {
     'capacity_kw': CAPACITY,
     'utilization_pct': UTILIZATION,
     'peak_15m_pct': f'max_over_time(({UTILIZATION})[15m:15s])',
     'critical_windows': f'count_over_time(({UTILIZATION} >= {CRITICAL_PCT:g})[15m:5s])',
+    'home_kw': SERIES.format('meter_demand_kw'),
+    'ev_kw': SERIES.format('ev_demand_kw'),
+    'solar_kw': SERIES.format('solar_generation_kw'),
 }
 
 
@@ -61,7 +66,8 @@ class PrometheusSource:
                 value = _finite(row.get('value', [None, None])[1])
                 if tx in ALL_TRANSFORMERS and value is not None:
                     out.setdefault(tx, {'capacity_kw': None, 'utilization_pct': None, 'peak_15m_pct': None,
-                                        'critical_windows': 0})[field] = value
+                                        'critical_windows': 0, 'home_kw': None, 'ev_kw': None,
+                                        'solar_kw': None})[field] = value
         for obs in out.values():
             obs['critical_windows'] = int(obs['critical_windows'] or 0)
         return out
@@ -79,6 +85,7 @@ HERO_SWING = 1.5
 CYCLE_S, INCIDENT_S, STAGGER_S = 240, 90, 48
 SAMPLE_S = 5
 WINDOW_S = 900
+HOME_SHARE, SOLAR_SHARE = 0.4, 0.05    # fixture split: homes 40% of net load, solar 5% of capacity, EVs the rest
 
 
 class FixtureSource:
@@ -100,6 +107,10 @@ class FixtureSource:
             critical, since = limits.get(tx, (None, math.inf))
             at = lambda t: self.utilization(index, t, critical if t >= since else None)
             window = [at(t) for t in range(end - WINDOW_S, end + 1, SAMPLE_S)]
-            out[tx] = {'capacity_kw': CAPACITIES[index], 'utilization_pct': at(now),
-                       'peak_15m_pct': max(window), 'critical_windows': sum(v >= CRITICAL_PCT for v in window)}
+            util, capacity = at(now), CAPACITIES[index]
+            net, solar = util * capacity / 100, SOLAR_SHARE * capacity
+            out[tx] = {'capacity_kw': capacity, 'utilization_pct': util,
+                       'peak_15m_pct': max(window), 'critical_windows': sum(v >= CRITICAL_PCT for v in window),
+                       'home_kw': round(HOME_SHARE * net, 2), 'ev_kw': round((1 - HOME_SHARE) * net + solar, 2),
+                       'solar_kw': round(solar, 2)}
         return out
