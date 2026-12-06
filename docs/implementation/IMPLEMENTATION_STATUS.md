@@ -86,13 +86,19 @@ tiles were not used: both need an API key. Verified: `.tools/dashboard-test-venv
 --ignore=tests/dashboard/test_browser.py tests/dashboard`: 202 passed. UI `ui@sha256:89552471...` deployed on AKS,
 `tools.demo_check` 29 PASS. `/home` use cases were not re-run after this rollout.
 
+Interactive map (2026-12-05): the `/live` Map tab also draws the 70 controllable EV chargers (`geo.charger_position`,
+150-400 m from their transformer, with feeder lines), coloured throttled/spared/normal. A side panel (`map_panel`) shows the
+selected transformer's load bar, net/EV/solar kW, state counts and its cars linked to `/driver`. Clicking a transformer or a
+car zooms in and selects it. Verified: map tests in `test_live.py`/`test_control_room.py` 3 passed; on AKS
+`ui@sha256:46a2de4b...` showed 25 transformer and 70 car markers, and a car click selected its transformer and row.
+
 ## Deployed on AKS (last recorded rollout, 2026-12-05)
 
 | Deployment | Image |
 |---|---|
 | `Deployment/api` | `smartgridevreview9e9.azurecr.io/smart-grid-kind/api@sha256:55f9dd24a3f9ed27679222a556285142a104033fd01db43fbf558731c03295e7` |
 | `Deployment/projection` | `smartgridevreview9e9.azurecr.io/smart-grid-kind/api@sha256:55f9dd24a3f9ed27679222a556285142a104033fd01db43fbf558731c03295e7` |
-| `Deployment/ui` | `smartgridevreview9e9.azurecr.io/smart-grid-kind/ui@sha256:d6e4e0e72ce5d64172f4f32e8ae00f34c5ded3bd432f0048537ffe0159393ad9` |
+| `Deployment/ui` | `smartgridevreview9e9.azurecr.io/smart-grid-kind/ui@sha256:46a2de4be4efb3685a95d4d39be10807b9d2eb3c9d609c58afa4dabd823c0388` |
 | `Deployment/fleet` | `smartgridevreview9e9.azurecr.io/smart-grid-kind/fleet@sha256:dbd3d28435245340596af87ba68c3c6af2fd4ac28f7be931486ef2efb24922a6` |
 | `Deployment/action` | `smartgridevreview9e9.azurecr.io/smart-grid-kind/action@sha256:b0487c04088a4a6ba4c655cbb7e38dfc6ec7bb5d32d31e8a5508e31f476ddbc6` |
 | `Deployment/planner` | `smartgridevreview9e9.azurecr.io/smart-grid-kind/planner@sha256:8a654360e995c0ab6a8e4004d94e5808334ed6594b2d160874bd3c6a1f4bbf5e` |

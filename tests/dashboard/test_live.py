@@ -209,10 +209,11 @@ def test_tx_query_preselects_and_a_map_marker_selects_a_transformer(page, server
     stepper = page.locator('.cr-saga')
     expect(stepper).to_have_attribute('aria-label', 'Control saga for tx-004', timeout=8000)
     page.get_by_role('tab', name='Map').click()
-    markers = page.locator('.cr-map path.leaflet-interactive')
+    markers = page.locator('.cr-map .leaflet-marker-pane path.leaflet-interactive')
     expect(markers).to_have_count(25, timeout=8000)
     markers.first.click(force=True)                                      # layers are added in id order: tx-001
-    expect(page.get_by_text(re.compile(r'^tx-001 · \d+ % of'))).to_be_visible(timeout=8000)
+    expect(page.locator('.cr-map-side .pa-chip.tx')).to_have_text('tx-001', timeout=8000)
+    expect(page.locator('.cr-map-side').get_by_text(re.compile(r'\d+ % of \d+ kW'))).to_be_visible()
     page.get_by_role('tab', name='Grid operations').click()
     expect(stepper).to_have_attribute('aria-label', 'Control saga for tx-001', timeout=8000)
 

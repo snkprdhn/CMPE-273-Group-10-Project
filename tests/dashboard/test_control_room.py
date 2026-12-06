@@ -240,6 +240,21 @@ def test_map_click_picks_the_nearest_marker_only_when_close_on_screen():
     assert geo.nearest(geo.position('tx-004'), ids, 14) == 'tx-004'
     assert geo.nearest((geo.SJSU[0] + .2, geo.SJSU[1]), ids, 14) is None          # 22 km away: no marker there
     assert geo.nearest(geo.SJSU, [], 14) is None
+    car = geo.charger_position('ev-004-07', 'tx-004')
+    assert 0.15 <= geo.distance_km(car, geo.position('tx-004')) <= 0.4 and car == geo.charger_position('ev-004-07', 'tx-004')
+    spots = {'tx-004': geo.position('tx-004'), 'ev-004-07': car}
+    assert geo.nearest(car, spots, 15, where=spots.__getitem__) == 'ev-004-07'
+
+
+def test_map_panel_lists_the_selected_transformers_cars_with_the_clicked_one_first():
+    from dashboard.control_room import map_panel
+    car = lambda i: dict(id=f'ev-004-0{i}', tx='tx-004', rate=7.2, maximum=7.2, priority=2, departure=None, freshness='GOOD', last=None)
+    t = dict(utilization=97, capacity=100, band='critical', managed=True, net=97, ev=40, solar=-3)
+    html = map_panel('tx-004', t, [car(1), car(2), dict(car(3), tx='tx-005')], [], device='ev-004-02')
+    assert html.index('EV 004-02') < html.index('EV 004-01') and 'EV 005' not in html and 'EV 004-03' not in html
+    assert 'href="/driver?device=ev-004-02"' in html and 'Normal 2' in html and 'critical' in html
+    assert 'Monitor-only' in map_panel('tx-009', dict(t, managed=False), [], [])
+    assert 'Click a transformer' in map_panel(None, None, [], [])
 
 
 def test_unchanged_topology_causes_no_chart_update():

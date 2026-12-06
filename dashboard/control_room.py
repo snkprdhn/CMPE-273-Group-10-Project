@@ -17,6 +17,16 @@ body.cr { background:#09090b; color:#e4e4e7; }
 .cr .q-header { background:#18181b; color:#e4e4e7; border-bottom:1px solid #27272a; }
 .cr-wrap { max-width:1760px; width:100%; margin:auto; padding:0 22px 96px; gap:8px; }      /* the fixed chaos dock never covers content */
 .cr .cr-map { height:max(320px, calc(100vh - 400px)); border-radius:8px; background:#09090b; }
+.cr-map-grid { display:grid; grid-template-columns:minmax(0,1fr) 340px; gap:12px; width:100%; }
+.cr-map-side { height:max(320px, calc(100vh - 400px)); overflow-y:auto; font-size:13px; display:flex; flex-direction:column; gap:10px; }
+.cr-map-side .bar { height:8px; border-radius:4px; background:#27272a; overflow:hidden; }
+.cr-map-side .bar > div { height:100%; }
+.cr-map-side .nums { display:grid; grid-template-columns:repeat(3,1fr); gap:6px; }
+.cr-map-side .nums div { background:#27272a; border-radius:6px; padding:4px 8px; }
+.cr-map-side .nums b { display:block; font-size:16px; color:#fafafa; }
+.cr-map-side .car { display:grid; grid-template-columns:84px 90px 1fr; align-items:center; gap:6px; padding:3px 4px; border-radius:6px; }
+.cr-map-side .car > :last-child { text-align:right; }
+.cr-map-side .car.sel { background:#27272a; outline:1px solid #fafafa; }
 .cr-map .leaflet-tile-pane { filter:invert(1) hue-rotate(180deg) grayscale(.5) brightness(.65) contrast(.9); }      /* light OSM tiles, dark theme */
 .cr-plan .q-btn.pa-chip { min-height:22px; padding:0 8px; }
 .cr-card { background:#18181b; border:1px solid #27272a; border-radius:10px; padding:10px 14px; box-shadow:none; }
@@ -642,7 +652,8 @@ def marker_style(t, selected=False, plan=False):
     pct = t.get('utilization')
     color = charts.BAND_COLORS.get(t.get('band') or band_of(pct), charts.BAND_COLORS['unknown'])
     return dict(radius=5 + round(min(max(pct or 0, 0), 120) / 10), color='#fafafa' if selected else persona_ui.BLUE if plan else '#09090b',
-                weight=3 if selected or plan else 1, fillColor=color, fillOpacity=.85 if t.get('managed') else .45)
+                weight=3 if selected or plan else 1, fillColor=color, fillOpacity=.85 if t.get('managed') else .45,
+                pane='markerPane')     # above the car dots and feeder lines, which arrive later in the overlay pane
 
 
 def marker_tip(name, t, throttled=0, limit=None):
@@ -650,6 +661,49 @@ def marker_tip(name, t, throttled=0, limit=None):
     safe = charts.NAMEPLATE_PCT if limit is None else limit
     return (f'<b>{escape(name)}</b> · ' + ('no data' if pct is None else f'{pct:.0f}% load') + f'<br>limit {safe:.1f}%' + (' (agent)' if limit is not None else '')
             + (f'<br>{throttled} throttled' if t.get('managed') else '<br>monitor-only'))
+
+
+CAR_COLORS = {'Throttled': persona_ui.AMBER, 'Spared': persona_ui.BLUE, 'Normal': persona_ui.GREEN}
+
+
+def car_marker(kind, mine=True, selected=False):
+    """Leaflet circleMarker options for one EV charger: colour by state, faded unless its transformer is selected."""
+    return dict(radius=6 if selected else 4, color='#fafafa' if selected else '#09090b', weight=2 if selected else 1,
+                fillColor=CAR_COLORS[kind], fillOpacity=1 if mine or selected else .35, opacity=1 if mine or selected else .35)
+
+
+def car_tip(c, kind):
+    return (f'<b>{escape(persona_ui.car_no(c["id"]))}</b> · {kind}<br>{fmt(c["rate"], 1)} of {fmt(c["maximum"], 1)} kW'
+            f'<br>priority {fmt(c["priority"])} · leaves {pt_time(c["departure"], seconds=False)}')
+
+
+def map_panel(name, t, chargers, actions, limit=None, device=None):
+    """Side panel of the map: the selected transformer's load and its EV chargers, with the selected car on top."""
+    if not t:
+        return '<div class="muted">Click a transformer or a car on the map.</div>'
+    pct, band = t.get('utilization'), t.get('band') or band_of(t.get('utilization'))
+    color = charts.BAND_COLORS.get(band, charts.BAND_COLORS['unknown'])
+    safe = charts.NAMEPLATE_PCT if limit is None else limit
+    throttling, settled = throttling_actions(actions), throttling_actions(actions, SETTLED)
+    mine = sorted((c for c in chargers if c['tx'] == name), key=lambda c: (c['id'] != device, c['id']))
+    kinds = {c['id']: charger_state(c, throttling, settled) for c in mine}
+    counts = {k: sum(v == k for v in kinds.values()) for k in CAR_COLORS}
+    out = [f'<div>{persona_ui.tx_link(name)} {persona_ui.badge(band, color)} '
+           f'<span class="muted">{"managed" if t.get("managed") else "monitor-only"}</span></div>',
+           f'<div><div class="bar"><div style="width:{min(max(pct or 0, 0), 100):.0f}%;background:{color}"></div></div>'
+           f'<div class="muted" style="margin-top:3px">{fmt(pct)} % of {fmt(t.get("capacity"))} kW · limit {safe:.1f} %'
+           + (' (agent)' if limit is not None else '') + '</div></div>',
+           '<div class="nums">' + ''.join(f'<div><span class="muted">{k}</span><b>{fmt(t.get(key))}</b></div>'
+                                          for k, key in (('Net kW', 'net'), ('EV kW', 'ev'), ('Solar kW', 'solar'))) + '</div>']
+    if not t.get('managed'):
+        return ''.join(out) + '<div class="muted">Monitor-only: no controllable EV chargers on this transformer.</div>'
+    out.append('<div>' + ' '.join(persona_ui.badge(f'{k} {v}', CAR_COLORS[k]) for k, v in counts.items()) + '</div>')
+    out.append('<h3>EV chargers</h3>' if mine else '<div class="muted">Loading chargers…</div>')
+    for c in mine:
+        out.append(f'<div class="car{" sel" if c["id"] == device else ""}">{persona_ui.car_link(c["id"])}'
+                   f'<span>{persona_ui.badge(kinds[c["id"]], CAR_COLORS[kinds[c["id"]]])}</span>'
+                   f'<span class="muted">{fmt(c["rate"], 1)} kW · P{fmt(c["priority"])} · {pt_time(c["departure"], seconds=False)}</span></div>')
+    return ''.join(out)
 
 
 class PlanFeed:
@@ -763,17 +817,22 @@ def register(planner=None):
                     with ui.element('div').classes('cr-card'):
                         with ui.row().classes('items-center justify-between w-full no-wrap'):
                             H('<h3>Grid map</h3>')
-                            H('<span class="muted cr-hint">click a marker to select it · size shows load · synthetic locations</span>')
-                        grid_map = ui.leaflet(center=geo.SJSU, zoom=14).classes('w-full cr-map')
-                        grid_map.clear_layers()
-                        grid_map.tile_layer(url_template=MAP_TILES, options={'attribution': MAP_ATTRIBUTION, 'maxZoom': 19})
-                        grid_map.on('map-click', lambda e: on_map_click(e))
-                        grid_map.on('init', lambda: map_init())
-                        with ui.row().classes('items-center justify-between w-full'):
-                            map_info = H('').style('font-size:13px')
-                            H(' '.join(persona_ui.badge(text, color) for text, color in (('normal', persona_ui.GREEN), ('warning', persona_ui.AMBER),
-                                                                                         ('critical', persona_ui.RED), ('agent limit', persona_ui.BLUE)))
-                              + ' <span class="muted text-xs">faded: monitor-only</span>')
+                            H('<span class="muted cr-hint">click a transformer or a car · hover for details · size shows load · synthetic locations</span>')
+                        with ui.element('div').classes('cr-map-grid'):
+                            grid_map = ui.leaflet(center=geo.SJSU, zoom=14).classes('w-full cr-map')
+                            grid_map.clear_layers()
+                            grid_map.tile_layer(url_template=MAP_TILES, options={'attribution': MAP_ATTRIBUTION, 'maxZoom': 19})
+                            grid_map.on('map-click', lambda e: on_map_click(e))
+                            grid_map.on('init', lambda: map_init())
+                            with ui.element('div').classes('cr-map-side'):
+                                with ui.row().classes('gap-1 no-wrap'):
+                                    ui.button('Transformer details', icon='open_in_new', on_click=lambda: show_transformer(state['selected'])).props('flat dense no-caps color=info')
+                                    ui.button('Whole city', icon='zoom_out_map', on_click=lambda: map_init()).props('flat dense no-caps color=info')
+                                map_info = H('')
+                        H('Transformers: ' + ' '.join(persona_ui.badge(text, color) for text, color in (('normal', persona_ui.GREEN), ('warning', persona_ui.AMBER),
+                                                                                                         ('critical', persona_ui.RED), ('agent limit', persona_ui.BLUE)))
+                          + ' <span class="muted text-xs">faded: monitor-only</span> · Cars: '
+                          + ' '.join(persona_ui.badge(k.lower(), c) for k, c in CAR_COLORS.items())).style('font-size:12px;margin-top:6px')
                     markers = {}
                 with ui.tab_panel(TAB_TX):
                     with ui.element('div').classes('cr-card'):
@@ -924,14 +983,22 @@ def register(planner=None):
             if name in data.tx:
                 await choose(name)
 
+        def map_spots():
+            spots = geo.positions(data.tx)
+            spots.update({c['id']: geo.charger_position(c['id'], c['tx']) for c in partition_chargers(data.chargers)[0] if c['tx'] in data.tx})
+            return spots
+
         async def on_map_click(event):
-            point = (event.args or {}).get('latlng') or {}
+            point, spots = (event.args or {}).get('latlng') or {}, map_spots()
             try:
-                name = geo.nearest((float(point['lat']), float(point['lng'])), data.tx, float(event.args.get('zoom', 14)))
+                name = geo.nearest((float(point['lat']), float(point['lng'])), spots, float(event.args.get('zoom', 14)), max_px=14, where=spots.__getitem__)
             except (KeyError, TypeError, ValueError):
                 return                     # a malformed browser event selects nothing
-            if name:
-                await choose(name)
+            if not name:
+                return
+            state['map_device'] = None if name in data.tx else name
+            grid_map.run_map_method('flyTo', list(spots[name]), max(16, float(event.args.get('zoom', 14))))      # cars are only clickable up close
+            await choose(name if name in data.tx else persona_ui.transformer_of(name))
 
         def map_init():
             """Frame every marker and bind the tooltips as soon as the map exists in the browser."""
@@ -941,6 +1008,21 @@ def register(planner=None):
 
         def refresh_map(selected):
             throttled = throttled_by_transformer(data.actions)
+            pool = [c for c in partition_chargers(data.chargers)[0] if c['tx'] in data.tx]
+            throttling, settled = throttling_actions(data.actions), throttling_actions(data.actions, SETTLED)
+            device = state.get('map_device') if persona_ui.transformer_of(state.get('map_device') or '') == selected else None
+            for c in pool:                 # feeder line and dot per controllable car, drawn once and restyled on change
+                kind, where = charger_state(c, throttling, settled), geo.charger_position(c['id'], c['tx'])
+                style, tip = car_marker(kind, c['tx'] == selected, c['id'] == device), car_tip(c, kind)
+                if c['id'] not in markers:
+                    grid_map.generic_layer(name='polyline', args=[[list(geo.position(c['tx'])), list(where)], dict(color='#71717a', weight=1, opacity=.5, interactive=False)])
+                    markers[c['id']] = grid_map.generic_layer(name='circleMarker', args=[list(where), style])
+                layer = markers[c['id']]
+                layer.args[1] = style
+                if grid_map.is_initialized and changed(state['signatures'], f'car-{c["id"]}', (style, tip)):
+                    layer.run_method('setStyle', style)
+                    layer.run_method('unbindTooltip')
+                    layer.run_method('bindTooltip', tip)
             for name in sorted(data.tx):
                 t, limit = data.tx[name], (data.active_plan(name) or {}).get('critical')
                 style, tip = marker_style(t, name == selected, limit is not None), marker_tip(name, t, throttled.get(name, 0), limit)
@@ -952,10 +1034,9 @@ def register(planner=None):
                     layer.run_method('setStyle', style)
                     layer.run_method('unbindTooltip')
                     layer.run_method('bindTooltip', tip)
-            t = data.tx.get(selected)
-            map_info.set_content('' if not t else f'<b>{escape(selected)}</b> · {fmt(t.get("utilization"))} % of {fmt(t.get("capacity"))} kW · '
-                                 f'{escape(str(t.get("band") or "unknown"))} · {throttled.get(selected, 0)} throttled · '
-                                 + ('managed' if t.get('managed') else 'monitor-only'))
+            panel = map_panel(selected, data.tx.get(selected), pool, data.actions, (data.active_plan(selected) or {}).get('critical'), device)
+            if changed(state['signatures'], 'map-panel', panel):
+                map_info.set_content(panel)
 
         async def on_select(event):
             if event.value and event.value != state['selected']:      # programmatic updates already match the state
@@ -1044,15 +1125,18 @@ def register(planner=None):
 
         async def on_tab(event):
             state['tab'] = event.value
-            if event.value == TAB_DEV:
+            if event.value in (TAB_DEV, TAB_MAP):
                 data.watch_devices()
                 await data.poll_devices(force=True)
             refresh()
 
         async def open_transformer(event):
             row = event.args[1] if isinstance(event.args, list) and len(event.args) > 1 and isinstance(event.args[1], dict) else {}
-            name = row.get('id')
+            await show_transformer(row.get('id'))
+
+        async def show_transformer(name):
             if name in data.tx:
+                tabs.set_value(TAB_TX)
                 state['tx_detail'] = name
                 data.select(name)
                 refresh()
@@ -1113,8 +1197,8 @@ def register(planner=None):
 
         def refresh():
             cloud_cover.set_visibility(bool(data.unmanaged_history))
-            if state['tab'] == TAB_OPS:
-                data.watch_devices()       # charger counts on the topology
+            if state['tab'] in (TAB_OPS, TAB_MAP):
+                data.watch_devices()       # charger counts on the topology, car dots on the map
             s, sc = data.summary(), data.scalars
             totals, now = s['totals'], datetime.now(timezone.utc)
             age = data.age()
