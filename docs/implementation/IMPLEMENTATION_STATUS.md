@@ -92,6 +92,17 @@ selected transformer's load bar, net/EV/solar kW, state counts and its cars link
 car zooms in and selects it. Verified: map tests in `test_live.py`/`test_control_room.py` 3 passed; on AKS
 `ui@sha256:46a2de4b...` showed 25 transformer and 70 car markers, and a car click selected its transformer and row.
 
+### Agent as the core component (2026-12-06, branch `agent-core`)
+
+Plan: `docs/implementation/AGENT_CORE_PLAN.md`. Fleet burst `heat_wave` doubles home-meter load on tx-001..tx-005
+(about 57 % → 78 % utilization). The planner replays the real 6 Sep 2022 San Jose temperatures (Open-Meteo archive),
+fetches NWS alerts and CAISO Today's Outlook (keyless, 10 min cache, stale on failure), and computes a per-transformer
+capacity split (home load without AC, AC at the hottest forecast hour, EV budget = derated limit − homes), frozen into
+each plan. `/agent` is the hub: loop strip, live data, capacity split, plan cards with the split, reasoning feed. Agent is
+second in the nav, the heat-wave card is first on `/home`. Verified: `tests/planner` 115 passed, `tests/devices/test_fleet.py`
+31 passed, `tests/dashboard` (no browser) 206 passed; on AKS fleet `bf05dceb…`, planner `53eecb5c…`, ui `868652a4…`,
+`tools.demo_check` 29 PASS, `/home` heat-wave case PASS, live `signals.nws`/`signals.caiso` status ok.
+
 ## Deployed on AKS (last recorded rollout, 2026-12-05)
 
 | Deployment | Image |

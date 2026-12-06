@@ -747,6 +747,21 @@ class Runner:
             run['ctx'].update(changes)
             self.version += 1
 
+    async def end_heat(self):
+        """Every other use case starts on a normal grid: the heat wave, its home AC and the agent's weather limits end."""
+        state = await self.planner.state()
+        if not state.get('available') or (state.get('settings') or {}).get('scenario') != 'heat_wave':
+            return
+        await self.planner.settings(scenario='normal')
+        for p in state.get('plans') or []:
+            if p.get('status') == 'ACTIVE' and p.get('trigger') == 'WEATHER':
+                await self.planner.release(p['plan_id'])
+        ok, _, cooldown = await self.control('/inject', {'kind': 'heat_wave', 'seconds': 0})
+        if cooldown:
+            await asyncio.sleep(9)
+            ok, _, _ = await self.control('/inject', {'kind': 'heat_wave', 'seconds': 0})
+        await asyncio.sleep(self.data.cooldown() if ok else 0)    # the use case's own first control must not hit the gap
+
     async def kickoff(self, run):
         """The first real call of a use case. Returns False (and ends the run) when it fails."""
         kind, now = run['kind'], self.clock()
@@ -757,6 +772,8 @@ class Runner:
             self.finish(run, 'error', error)
             return False
 
+        if kind != 'heat_wave':
+            await self.end_heat()
         if kind == 'heat_wave':
             reply = await self.planner.settings(scenario='heat_wave', scenario_minutes=HEAT_MINUTES)
             if not reply.ok:

@@ -7,9 +7,9 @@ This document gives the order, what to click, what to point at and what to say. 
 |---|---|---|
 | 0:00 | 1. The problem | `/home` |
 | 1:00 | 2. Architecture | this diagram |
-| 3:30 | 3. 6 PM EV rush: the closed loop | `/home` → `/live?tx=tx-003` |
-| 6:00 | 4. Heat wave: the planner agent | `/home` → `/agent` |
-| 8:00 | 5. Fleet manager and driver | `/fleet`, `/driver` |
+| 3:30 | 3. The agent: heat wave | `/home` → `/agent` |
+| 6:30 | 4. 6 PM EV rush: the closed loop | `/home` → `/live?tx=tx-003` |
+| 8:30 | 5. Fleet manager and driver | `/fleet`, `/driver` |
 | 10:00 | 6. Failure and recovery | `/home` → Grafana Kafka |
 | 12:30 | 7. System health and scale | Grafana System overview |
 | 13:30 | 8. Impact and wrap-up | `/impact` |
@@ -41,7 +41,8 @@ Trace one reading left to right, then the command coming back.
 5. **Fenced gateway.** Each command carries the Action leader's epoch. The gateway rejects commands from a stale leader,
    so a restarted or split Action cannot fight the current one. Chargers apply the new rate and acknowledge it on
    `grid.command-result.v1`, which closes the loop.
-6. **Planner agent.** Before the evening peak, the agent reads the Open-Meteo forecast and recent overloads and computes
+6. **Grid agent.** The agent reads live data (Open-Meteo weather, NWS heat alerts, CAISO grid demand), forecasts how much
+   the homes will need with AC, gives EV chargers the rest, and reads recent overloads. It computes
    a safer limit with the IEEE C57.91 derating rule (1.5 % per °C above 30 °C). The decision is plain code. The language
    model only writes the explanation, with a template fallback. An operator approves the plan on `grid.plan.v1`, and Action
    enforces it.
@@ -70,7 +71,35 @@ Point at the use-case grid: "Each card is a real scenario we can run on the live
 
 Use the diagram above. Follow the walkthrough.
 
-## 3. 6 PM EV rush: the closed loop (3:30 to 6:00)
+## 3. The agent: heat wave (3:30 to 6:30)
+
+This is the centre of the demo. The agent senses live data, forecasts, plans, and acts through the pipeline.
+
+**Click:** `/home` → "AI agent: heat wave" → **Run**, then open **Agent** (the nav tab right after Home).
+
+**Point at, top to bottom:**
+1. **Agent loop strip:** Sense → Forecast → Plan → Act → Verify. The glowing step is what the agent is doing now.
+2. **What the agent sees:** live NWS alerts and the live California grid (CAISO demand vs forecast, CO2), fetched from
+   the internet every 10 minutes. The weather card shows the **replay of 6 Sep 2022**, the day California set its
+   all-time demand record (52,061 MW): about 46 °C in San Jose at 2 PM, real hourly data from the Open-Meteo archive.
+3. **Capacity split:** for each managed transformer, blue is home load without AC, hatched orange is the extra AC the
+   agent expects at the peak, green is what is left for EVs, the white tick is the derated limit. The homes really
+   are running AC now: the heat-wave run turns on the fleet's AC load on tx-001 to tx-005.
+4. **Needs your decision:** "Reserve 45 kW for homes, cap EVs at 35 kW", limit 71.5 %. Click **Approve**.
+5. **Reasoning feed:** "Forecast 46 °C → proposed limit 71.5 %", then "Approved by operator → grid.plan.v1 → Action
+   applied". Later: "Verified: peak … (predicted …) ✓ held".
+6. Switch to **Live** → the "Agent limits" banner, and the transformer bar now has the lower limit tick.
+
+**Say:**
+- "Homes come first: you cannot ask a family to switch off AC at 46 °C. The agent forecasts how much the homes will need
+  and gives EV chargers whatever is left. Cars charge slower now and still finish by their ready-by time."
+- "The decision is plain code: IEEE C57.91 derating plus an AC load model. The language model only writes the
+  explanation, with a template fallback."
+- "Approve publishes the plan to Kafka. Action applies it through the same outbox, Debezium and fenced gateway as
+  every other command, so the agent's decision is also delivered exactly once and can't come from a stale leader."
+- Ask GridBalance: "Why did the agent propose a lower limit?" → **Ask**.
+
+## 4. 6 PM EV rush: the closed loop (6:30 to 8:30)
 
 **Click:** `/home` → "6 PM EV rush" → **Run**. Then click the **Live** watch link (opens `/live?tx=tx-003`).
 
@@ -91,27 +120,7 @@ Use the diagram above. Follow the walkthrough.
 
 **Optional (10 s):** the **Map** tab. Markers are coloured by risk and sized by load; click one to select it.
 
-## 4. Heat wave: the planner agent (6:00 to 8:00)
-
-**Click:** `/home` → "Heat-wave evening" → **Run**, then the **Agent** watch link.
-
-**Point at:**
-1. **Needs your decision** card: "tx-00X · Heat forecast · limit 80.8 %". The bars compare the expected peak without the
-   plan against the new limit.
-2. Click **Approve**. The plan moves to **Active plans** with its limit and expiry.
-3. **Weather** card: 40 °C now, "Can safely carry 85 %".
-4. **Ask GridBalance:** type "Why did the agent propose a lower limit?" → **Ask**.
-
-**Say:**
-- "A transformer carries less when it is hot. The agent reads the forecast and derates it with the IEEE formula. That
-  part is plain code, so it is predictable and testable."
-- "The language model only explains. It never sends a command, and if it is down we fall back to template text."
-- "A human approves, and Action still validates and fences every change."
-
-The card keeps running in the background: an EV rush follows and is held at the new, lower limit. It can take up to
-5 minutes, so continue with section 5 and check the card at the end.
-
-## 5. Fleet manager and driver (8:00 to 10:00)
+## 5. Fleet manager and driver (8:30 to 10:00)
 
 **`/fleet` (1 minute).** Point at:
 - the tiles: depot power, tx-004 load against its limit, on time, short at departure, and next departure;
