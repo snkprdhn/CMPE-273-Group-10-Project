@@ -38,3 +38,14 @@ checkpoints/
 .DS_Store
 .idea/
 .vscode/
+
+# Terraform working data, private inputs, state and saved plans
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfvars.json
+*.tfplan
+tfplan
+crash.log
+crash.*.log
