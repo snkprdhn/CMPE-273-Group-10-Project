@@ -270,6 +270,20 @@ phase, not the current milestone.
 
 ## Delivery verification tooling
 
+### Terraform provisioning configuration (2026-12-07)
+
+`infra/terraform` adds Terraform CLI **1.13.5**, AzureRM **4.54.0** and AzAPI
+**2.9.0**, with provider checksums in its `.terraform.lock.hcl`. The macOS ARM64
+CLI archive SHA-256 is
+`1bf942231235e7e1a4c38c6d7b820e54f526ac487f87d19f0c4a425c6ddb62cb`, verified
+against HashiCorp's published sums. The AKS ARM API is pinned to **2025-10-01**
+so both node pools can explicitly disable SSH. AzAPI 2.7.0 was rejected locally
+because its embedded schema does not support that API version; schema validation
+remains enabled with 2.9.0. These pins apply to infrastructure configuration only;
+application/runtime pins are unchanged. Local formatting, validation and mock
+provider tests pass; Azure plan, pricing/quota checks and real provisioning have
+not run. See implementation status for commands.
+
 - Standard hosted jobs select Ubuntu 24.04 and Python 3.12.9. Checkout,
   setup-python, and artifact upload actions are pinned by commit. kubectl 1.34.0
   and Helm 3.19.0 use the matching amd64 SHA-256s from the existing version
