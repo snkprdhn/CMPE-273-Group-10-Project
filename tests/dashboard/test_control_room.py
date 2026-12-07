@@ -212,6 +212,61 @@ def test_compact_topology_uses_shorter_pills():
     assert compact['symbolSize'][1] < normal['symbolSize'][1]
 
 
+def test_live_loop_topology_shows_only_managed_transformers_as_load_bars():
+    from dashboard.control_room import loop_topology, others_text
+    tx = fleet(critical=('tx-002', 'tx-011'))
+    option = loop_topology(tx, {'tx-002': 7}, 'tx-002', actions=[a_action('tx-002', 'RECOVERY_MONITORING', 7)], limits={'tx-002': 80.8}, charging={'tx-002': 9})
+    json.dumps(option, allow_nan=False)
+    assert len(option['series']) == 8                  # fixed count, so an update merges; the last is the agent's plan line
+    points = node_points(option)
+    assert sorted(n for n in points if n.startswith('tx-') and ' ' not in n) == [f'tx-00{i}' for i in range(1, 6)]   # tx-011 is unmanaged: left out
+    assert [n['name'] for n in option['series'][5]['data']] == ['tx-002']                                           # critical pulses
+    assert points['tx-004'] == [41, 94 - 3 * 88 / 4]
+    bars = option['series'][6]['data']
+    *fills, limit, label = [n for n in bars if n['name'] == 'tx-002']       # every part of a bar is named after its transformer: clicks select it
+    assert abs(sum(f['symbolSize'][0] for f in fills) - 99 / 100 * 160) < .2 and limit['itemStyle']['color'] == charts.PALETTE['sky']
+    assert label['label']['formatter'] == 'tx-002  99% / 80.8%'
+    assert [b['label']['formatter'] for b in bars if b['name'] == 'tx-001' and 'label' in b] == ['tx-001  51% / 95%']
+    tracks = {n['name']: n for n in option['series'][4]['data'] + option['series'][5]['data']}
+    assert tracks['tx-002']['label']['formatter'].startswith('Homes ') and 'AC' not in tracks['tx-002']['label']['formatter']
+    assert loop_topology(tx, heat=True)['series'][4]['data'][5]['label']['formatter'].endswith('▲ AC')
+    nodes = {n['name']: n for n in option['series'][4]['data']}
+    assert nodes['tx-002 chargers']['label']['formatter'] == '7 throttled\n9 charging'
+    assert nodes['Control saga']['label']['formatter'] == 'Control saga\ntx-002 · recovering'
+    assert any(line.get('label', {}).get('formatter') == 'EV 0 kW' for line in option['series'][0]['data'])
+    assert others_text(tx) == '+20 others · 1 watch' and others_text(fleet(critical=())) == '+20 others OK'
+    assert loop_topology({})['series'][4]['data'][-2]['name'] == 'Grid + Solar'
+    from dashboard.control_room import agent_view
+    view = agent_view({'plans': [], 'agent': {'enabled': True}, 'weather': {'hourly': [{'temp_c': 46.4}]},
+                       'signals': {'nws': {'alerts': []}, 'caiso': {'demand_mw': 97, 'forecast_mw': 100}}}, {'tx-003': 76.2})
+    assert view == dict(status='active', text='1 limit in force', inputs='46 °C · CAISO 97 %', plan='tx-003 76.2 %')
+    agent = loop_topology(tx, agent=view)
+    assert 'Grid agent' in node_points(agent) and len(agent['series'][7]['data']) == 1        # the plan line into the saga                                     # empty fleet still renders
+
+
+def test_map_click_picks_the_nearest_marker_only_when_close_on_screen():
+    from dashboard import geo
+    ids = [f'tx-{i:03d}' for i in range(1, 26)]
+    assert geo.nearest(geo.position('tx-004'), ids, 14) == 'tx-004'
+    assert geo.nearest((geo.SJSU[0] + .2, geo.SJSU[1]), ids, 14) is None          # 22 km away: no marker there
+    assert geo.nearest(geo.SJSU, [], 14) is None
+    car = geo.charger_position('ev-004-07', 'tx-004')
+    assert 0.06 <= geo.distance_km(car, geo.position('tx-004')) <= 0.16 and car == geo.charger_position('ev-004-07', 'tx-004')
+    spots = {'tx-004': geo.position('tx-004'), 'ev-004-07': car}
+    assert geo.nearest(car, spots, 15, where=spots.__getitem__) == 'ev-004-07'
+
+
+def test_map_panel_lists_the_selected_transformers_cars_with_the_clicked_one_first():
+    from dashboard.control_room import map_panel
+    car = lambda i: dict(id=f'ev-004-0{i}', tx='tx-004', rate=7.2, maximum=7.2, priority=2, departure=None, freshness='GOOD', last=None)
+    t = dict(utilization=97, capacity=100, band='critical', managed=True, net=97, ev=40, solar=-3)
+    html = map_panel('tx-004', t, [car(1), car(2), dict(car(3), tx='tx-005')], [], device='ev-004-02')
+    assert html.index('EV 004-02') < html.index('EV 004-01') and 'EV 005' not in html and 'EV 004-03' not in html
+    assert 'href="/driver?device=ev-004-02"' in html and 'Normal 2' in html and 'critical' in html
+    assert 'Monitor-only' in map_panel('tx-009', dict(t, managed=False), [], [])
+    assert 'Click a transformer' in map_panel(None, None, [], [])
+
+
 def test_unchanged_topology_causes_no_chart_update():
     tx = {'tx-001': dict(utilization=50, net=50, capacity=100, band='normal', managed=True, incident=False)}
     store = {}
@@ -465,9 +520,9 @@ def test_every_action_status_has_a_sentence_and_the_example_reads_correctly():
     sentences = {}
     for status in DEFINITIONS['ActionStatus']['enum']:
         sentences[status] = decision(dict(base, status=status), 97)
-        assert 'status ' not in sentences[status].split('→')[1][:8] and sentences[status].startswith('18:02:11 · <b>tx-003</b> (triggered at 97 %) → ')
+        assert 'status ' not in sentences[status].split('→')[1][:8] and sentences[status].startswith('10:02:11 · <b>tx-003</b> (triggered at 97 %) → ')
     assert len(set(sentences.values())) == len(sentences)
-    assert sentences['REDUCTION_CONFIRMED'] == ('18:02:11 · <b>tx-003</b> (triggered at 97 %) → throttled 18 lowest-priority chargers · '
+    assert sentences['REDUCTION_CONFIRMED'] == ('10:02:11 · <b>tx-003</b> (triggered at 97 %) → throttled 18 lowest-priority chargers · '
                                                 '44/46 kW confirmed · acked 18/18')
     assert 'safe hold' in sentences['PARTIALLY_APPLIED'] and 'safe hold' in sentences['TIMED_OUT'] and 'safe hold' in sentences['NEEDS_OPERATOR_REVIEW']
     assert 'restoring' in sentences['RESTORE_DISPATCHED'] and 'restored' in sentences['COMPLETED']
@@ -523,11 +578,26 @@ def test_topology_effect_has_no_trail_so_hidden_tab_redraws_cannot_fail():
     assert option['series'][0]['effect']['trailLength'] == 0
 
 
-def test_charts_use_utc_like_the_header_and_the_decision_log():
-    assert charts.base('x')['useUTC'] is True and charts.base()['useUTC'] is True
-    assert charts.spark([(1, 2)], 1, '#fff')['useUTC'] is True
+def test_chart_time_axes_read_pacific_time_as_hh_mm():
     for option in (charts.fleet_load([]), charts.transformer_detail([], [], 'tx-001'), charts.throughput([])):
-        assert option['useUTC'] is True
+        axis = option['xAxis']
+        assert axis['type'] == 'time' and axis['axisLabel'][':formatter'] == charts.AXIS_TIME_JS and axis['minInterval'] == 60_000
+        assert axis['axisPointer']['label'][':formatter'] == charts.POINTER_TIME_JS
+        json.dumps(option, allow_nan=False)
+    for js in (charts.AXIS_TIME_JS, charts.POINTER_TIME_JS):
+        assert "timeZone: 'America/Los_Angeles'" in js and "hourCycle: 'h23'" in js and 'day' not in js     # HH:MM, never a day number
+    assert charts.POINTER_TIME_JS.endswith("+ ' PT'; })()")
+
+
+def test_text_times_are_pacific_across_utc_midnight():
+    from dashboard.control_room import pt_clock, pt_time
+    # 23:59:30 UTC and 00:00:30 UTC the next day are both the same Pacific afternoon (PST is UTC-8 in December).
+    assert pt_time('2026-12-04T23:59:30Z') == '15:59:30' and pt_time('2026-12-05T00:00:30Z') == '16:00:30'
+    assert pt_time('2026-12-05T00:00:30Z', seconds=False) == '16:00' and pt_time(epoch('2026-12-05T00:00:30Z')) == '16:00:30'
+    assert pt_time('2026-07-01T00:30:00Z') == '17:30:00'                                          # PDT, UTC-7
+    assert pt_time(None) == '–' and pt_time('junk', default='') == '' and pt_time('2026-12-05T00:00:30') == '–'   # naive: refused
+    assert pt_clock(datetime(2026, 12, 5, 0, 0, 30, tzinfo=timezone.utc)) == '2026-12-04 16:00:30 PT'
+    assert decision(dict(transformer_id='tx-003', status='COMPLETED', transition_time='2026-12-05T00:00:30Z')).startswith('16:00:30 · ')
 
 
 def test_throughput_leaves_room_for_a_wrapped_legend():
@@ -611,17 +681,26 @@ def test_monitor_only_transformers_never_request_loads():
     assert calls == ['/v1/transformers/tx_002/loads'] and 'loads' in fleet.errors      # a managed one is still requested (this stub answers 404)
 
 
-def test_rush_target_is_the_least_loaded_hero_without_an_incident():
-    tx = {f'tx-00{i}': dict(managed=True, incident=False, band='normal', utilization=u) for i, u in enumerate((60, 40, 97, 55, 70), 1)}
-    tx['tx-009'] = dict(managed=False, incident=False, band='normal', utilization=5)           # monitor-only is never a target
-    assert rush_target(tx) == 'tx-002'
-    tx['tx-002'] = dict(tx['tx-002'], incident=True)
-    assert rush_target(tx) == 'tx-004'
-    tx['tx-003']['incident'] = False
-    for name in tx:
-        tx[name]['incident'] = tx[name]['managed']
-    assert rush_target(tx) == 'tx-002'                                                           # everything busy: still the least loaded
-    assert rush_target({}) == 'tx-003' and rush_target({'tx-009': tx['tx-009']}) == 'tx-003'
+def test_rush_target_prefers_a_planned_transformer_then_the_selected_one_then_tx_003():
+    heroes = ['tx-001', 'tx-002', 'tx-003', 'tx-004', 'tx-005']
+    assert rush_target(heroes) == 'tx-003'                                                       # nothing planned or selected
+    assert rush_target(heroes, selected='tx-004') == 'tx-004'
+    assert rush_target(heroes, ['tx-005'], selected='tx-004') == 'tx-005'                         # a plan wins over the selection
+    assert rush_target(heroes, ['tx-002', 'tx-005'], selected='tx-004') == 'tx-002'               # first in preference order
+    assert rush_target(heroes, ['tx-012'], selected='tx-012') == 'tx-003'                          # monitor-only: never a target
+    assert rush_target(['tx-001', 'tx-002'], (), selected=None) == 'tx-001' and rush_target([]) == 'tx-003'
+
+
+def test_plan_targets_put_active_plans_before_proposals():
+    from dashboard.fleet_data import FleetData
+    now = [epoch('2026-12-04T23:50:00Z')]
+    fleet = FleetData('http://p', clock=lambda: now[0])
+    assert fleet.plan_targets() == []
+    fleet.set_plans(planner_state(plan('tx-005', 'PROPOSED', created_at='2026-12-04T23:40:00Z'), plan('tx-002', 'PROPOSED', created_at='2026-12-04T23:45:00Z'),
+                                  plan('tx-003', 'ACTIVE'), plan('tx-001', 'REJECTED'), plan('tx-004', 'WITHDRAWN')))
+    assert fleet.plan_targets() == ['tx-003', 'tx-002', 'tx-005']
+    now[0] += 120                                                                                  # no tab read the planner for 2 minutes
+    assert fleet.plan_targets() == [] and fleet.active_plan('tx-003') is None
 
 
 # --- closed-loop stepper and pipeline strip ------------------------------------------------------------------------------
@@ -869,7 +948,7 @@ def test_charger_rows_filter_by_transformer_priority_state_and_search():
     rows = charger_rows(chargers, actions)
     assert [r['id'] for r in rows] == ['ev-001', 'ev-002', 'ev-003', 'ev-004', 'ev-005'] and set(rows[0]) == {c['name'] for c in CHARGER_COLUMNS}
     assert [r['state'] for r in rows] == ['Throttled', 'Throttled', 'Spared', 'Normal', 'Normal']
-    assert rows[0]['rate'] == '7.2 / 7.2' and rows[0]['departure'] == '20:30' and rows[0]['minimum'] == 1.4 and rows[0]['last'] == 'APPLIED · 1.4 kW · 18:02:12' and rows[2]['last'] == '–'
+    assert rows[0]['rate'] == '7.2 / 7.2' and rows[0]['departure'] == '12:30' and rows[0]['minimum'] == 1.4 and rows[0]['last'] == 'APPLIED · 1.4 kW · 10:02:12' and rows[2]['last'] == '–'
     assert rows[0]['freshness'] == 'Fresh'
     assert [r['id'] for r in charger_rows(chargers, actions, transformer='tx-001')] == ['ev-005']
     assert [r['id'] for r in charger_rows(chargers, actions, priority='0')] == ['ev-001', 'ev-005']
@@ -949,14 +1028,6 @@ def test_spared_waits_until_every_selected_charger_has_a_projected_result():
     assert [r['state'] for r in charger_rows(chargers, pending)] == ['Throttled', 'Normal', 'Normal']
     assert SETTLED == ('REDUCTION_CONFIRMED', 'RECOVERY_MONITORING')
     assert charger_state(chargers[1], throttling_actions(pending), throttling_actions(pending, SETTLED)) == 'Normal'
-
-
-def test_rush_target_keeps_a_quiet_current_target_and_moves_only_when_it_gets_busy():
-    tx = {f'tx-00{i}': dict(managed=True, incident=False, band='normal', utilization=u) for i, u in enumerate((60, 40, 97, 55, 70), 1)}
-    assert rush_target(tx, current='tx-005') == 'tx-005'                                 # quiet: keep, even though tx-002 is lighter
-    tx['tx-005']['incident'] = True
-    assert rush_target(tx, current='tx-005') == 'tx-002'                                 # busy: move to the least loaded quiet one
-    assert rush_target(tx, current='tx-009') == 'tx-002' and rush_target(tx) == 'tx-002'
 
 
 def test_kpis_stop_growing_while_the_actions_api_fails():
@@ -1057,3 +1128,176 @@ def test_correctness_scalars_use_five_minute_window_and_partition_metrics():
     bar = charts.lag_bars({'integration-kind.projection-telemetry': 10, 'integration-kind.projection': 0,
                            'integration-kind.action.control.v1': 2, 'agg-fleet-v1-aggregation-v1': 5})
     assert bar['yAxis']['data'] == ['Flink aggregation', 'Action', 'Projection', 'Projection telemetry']
+
+
+# --- agent plans on /live --------------------------------------------------------------------------------------------
+
+def plan(tx='tx-003', status='ACTIVE', critical=80.8, warning=68.0, valid_from='2026-12-04T23:46:00Z', valid_until='2026-12-05T00:46:00Z', **extra):
+    return dict(plan_id=f'p-{tx}-{status}', transformer_id=tx, kind='OPERATING_LIMIT', trigger='WEATHER', status=status,
+                created_at='2026-12-04T23:40:00Z', valid_from=valid_from, valid_until=valid_until,
+                thresholds=dict(warning_pct=warning, critical_pct=critical, recovery_pct=63.8)) | extra
+
+
+def planner_state(*plans, available=True):
+    return dict(available=available, settings={}, transformers=[], plans=list(plans))
+
+
+def test_active_plans_keep_only_active_plans_in_force_with_valid_thresholds():
+    from dashboard.fleet_data import active_plans
+    now = epoch('2026-12-04T23:50:00Z')
+    found = active_plans([plan(), plan('tx-001', 'PROPOSED'), plan('tx-002', 'RELEASED'), plan('tx-004', 'BRAND_NEW'),
+                          plan('tx-005', valid_until='2026-12-04T23:49:00Z'),                       # already over
+                          plan('tx-006', critical=97.0), plan('tx-007', critical='80'), plan('tx-008', critical=None),
+                          plan('tx-009', warning=90.0), 'junk', None, dict(status='ACTIVE')], now)
+    assert sorted(found) == ['tx-003', 'tx-009']
+    assert {k: found['tx-003'][k] for k in ('plan_id', 'transformer', 'warning', 'critical', 'valid_from', 'valid_until', 'trigger')} == dict(
+        plan_id='p-tx-003-ACTIVE', transformer='tx-003', warning=68.0, critical=80.8,
+        valid_from=epoch('2026-12-04T23:46:00Z'), valid_until=epoch('2026-12-05T00:46:00Z'), trigger='WEATHER')
+    assert found['tx-009']['warning'] == round(80.8 * 80 / 95, 1)                                    # warning not below critical: derived
+    assert active_plans(None, now) == {} and active_plans([plan(valid_from=None, valid_until=None)], now)['tx-003']['valid_from'] is None
+
+
+def test_bands_use_the_agent_limit_while_a_plan_is_active():
+    now = [epoch('2026-12-04T23:50:00Z')]
+    fleet = FleetData('http://prometheus', clock=lambda: now[0])
+    fleet.http = httpx.AsyncClient(transport=httpx.MockTransport(prometheus))
+    run(fleet.poll())
+    assert fleet.tx['tx_001']['band'] == 'normal' and fleet.limits('tx_001') == (80.0, 95.0)          # 60 % of capacity
+    fleet.set_plans(planner_state(plan('tx_001', critical=59.0, warning=50.0)))
+    assert fleet.tx['tx_001']['band'] == 'critical' and fleet.limits('tx_001') == (50.0, 59.0)       # re-banded at once
+    run(fleet.poll())
+    assert fleet.tx['tx_001']['band'] == 'critical' and fleet.summary()['counts']['critical'] == 2    # and on every later poll
+    fleet.set_plans(planner_state(plan('tx_001', critical=76.0, warning=58.0)))
+    assert fleet.tx['tx_001']['band'] == 'warning' and fleet.tx['tx_003']['band'] == 'normal'        # other transformers keep 80/95
+    fleet.set_plans(planner_state(available=False))                                                 # agent down: last known plan stays
+    assert fleet.tx['tx_001']['band'] == 'warning' and fleet.planner_available is False
+    now[0] = epoch('2026-12-05T00:46:00Z')                                                          # the plan ended
+    run(fleet.poll())
+    assert fleet.tx['tx_001']['band'] == 'normal' and fleet.active_plan('tx_001') is None
+    fleet.set_plans(planner_state(plan('tx_001', 'RELEASED', critical=59.0)))
+    assert fleet.tx['tx_001']['band'] == 'normal'
+
+
+def test_detail_chart_draws_the_limit_as_a_step_at_the_plan_start():
+    start, at, end = 1000, 1200, 1295
+    rows = [(t, 60, 80, 100) for t in range(start, end + 1, 5)]
+    option = charts.transformer_detail(rows, [], 'tx-003', plan=dict(critical=80.8, valid_from=at))
+    json.dumps(option, allow_nan=False)
+    lines = option['series'][0]['markLine']['data']
+    segments = [m for m in lines if isinstance(m, list)]
+    assert [[p['coord'] for p in seg] for seg in segments] == [
+        [[start * 1000, 95.0], [at * 1000, 95.0]],          # nameplate critical before the plan
+        [[at * 1000, 95.0], [at * 1000, 80.8]],             # the step down
+        [[at * 1000, 80.8], [end * 1000, 80.8]]]            # the agent's limit after it
+    labels = [seg[0]['label']['formatter'] for seg in segments if seg[0]['label']['show']]
+    assert labels == ['critical 95%', 'agent limit 80.8 %']
+    assert not any(isinstance(m, dict) and m.get('yAxis') is not None for m in lines)               # no full-width 95 % line any more
+    before = charts.transformer_detail(rows, [], 'tx-003', plan=dict(critical=80.8, valid_from=start - 600))
+    assert [[p['coord'] for p in seg] for seg in before['series'][0]['markLine']['data']] == [[[start * 1000, 80.8], [end * 1000, 80.8]]]
+    plain = charts.transformer_detail(rows, [], 'tx-004')
+    assert [m['label']['formatter'] for m in plain['series'][0]['markLine']['data']] == ['critical 95%']
+    assert plain['series'][0]['markLine']['data'][0]['yAxis'] == 95.0
+    fresh = charts.transformer_detail(rows, [], 'tx-003', plan=dict(critical=80.8, valid_from=end + 2, valid_until=end + 3600))
+    assert [[p['coord'] for p in seg] for seg in fresh['series'][0]['markLine']['data']][-1] == [[end * 1000, 80.8], [(end + 60) * 1000, 80.8]]   # approved after the last sample
+    empty = charts.transformer_detail([], [], 'tx-003', plan=dict(critical=80.8, valid_from=at))
+    assert empty['series'][0]['markLine']['data'] == []                                              # no capacity known yet: no line
+
+
+def test_saga_wording_names_the_agent_limit():
+    from dashboard.control_room import saga_limit
+    active = dict(critical=80.8, valid_from=epoch('2026-11-26T18:00:00Z'))
+    html = saga_steps(saga('REDUCTION_CONFIRMED', 10, confirmed=44.0), 82, limit=80.8)
+    assert [' '.join(t) for _, t in steps(html)][0] == '✓ Overload at 82 % (agent limit 80.8 %)'
+    idle = saga_steps(None, name='tx-003', limit=80.8)
+    assert 'the saga starts at 80.8 % of capacity (agent limit, nameplate 95 %)' in idle and '95 % of capacity.' not in idle
+    assert 'the saga starts at 95 % of capacity.' in saga_steps(None, name='tx-004')
+    assert 'agent limit' not in saga_steps(saga('REDUCTION_CONFIRMED', 10, confirmed=44.0), 97)
+    assert saga_limit(None, None, active) == 80.8 and saga_limit(None, None, None) is None
+    assert saga_limit(saga('REDUCTION_CONFIRMED'), 82, active) == 80.8                              # fired below 95 %: the agent's limit
+    old = saga('REDUCTION_CONFIRMED', transition_time='2026-11-26T17:50:00Z')
+    assert saga_limit(old, 97, active) is None and saga_limit(dict(old, transition_time='2026-11-26T18:01:00Z'), 97, active) == 80.8
+    assert '&lt;' in saga_steps(None, name='<b>', limit=80.8) and 'agent limit –' not in saga_steps(None, name='tx', limit='80')
+
+
+def test_plan_strip_text_names_the_limit_the_reason_and_the_end_in_pacific_time():
+    from dashboard.control_room import plan_text
+    from dashboard.fleet_data import active_plans
+    found = active_plans([plan(valid_until='2026-12-05T00:46:00Z')], epoch('2026-12-04T23:50:00Z'))['tx-003']
+    assert plan_text(found) == 'tx-003 · safe limit lowered to 80.8 % (heat forecast) until 4:46 PM PT'
+    assert plan_text(dict(found, trigger='PATTERN', valid_until=None)) == 'tx-003 · safe limit lowered to 80.8 % (repeated overloads)'
+    assert plan_text(dict(found, trigger='NEW_KIND')) .startswith('tx-003 · safe limit lowered to 80.8 % (new kind) until')
+
+
+def test_plan_feed_hands_every_banner_read_to_live_and_survives_a_bad_callback():
+    from dashboard.control_room import PlanFeed
+    class Planner:
+        calls = 0
+        async def state(self):
+            Planner.calls += 1
+            return planner_state(plan())
+        async def approve(self, plan_id):
+            return plan_id
+    seen = []
+    feed = PlanFeed(Planner(), seen.append)
+    assert run(feed.state())['plans'][0]['status'] == 'ACTIVE' and len(seen) == 1 and Planner.calls == 1   # one read, two users
+    assert run(feed.approve('x')) == 'x'
+    broken = PlanFeed(Planner(), lambda s: 1 / 0)
+    assert run(broken.state())['available'] is True
+
+
+def test_dock_is_disabled_while_sending_and_during_the_cooldown():
+    from dashboard.control_room import dock_state
+    from dashboard.fleet_data import CONTROL_GAP
+    assert dock_state(False, 0) == (True, '') and dock_state(True, 0) == (False, 'sending…')
+    assert dock_state(False, 7.2) == (False, 'next control in 8 s') and dock_state(False, .1) == (False, 'next control in 1 s')
+    now = [100.0]
+    fleet = FleetData('http://prometheus', fleet='http://fleet', fleet_token='t', clock=lambda: now[0])
+    fleet.http = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={'ok': True})))
+    assert fleet.cooldown() == 0
+    run(fleet.control('/inject', {'kind': 'duplicates', 'seconds': 30}))
+    assert fleet.cooldown() == CONTROL_GAP and fleet.control_pending is False
+    now[0] += 3
+    assert fleet.cooldown() == CONTROL_GAP - 3
+    try:
+        run(fleet.control('/inject', {'kind': 'duplicates', 'seconds': 30}))
+        raise AssertionError('second call inside the window must fail')
+    except RuntimeError as exc:
+        assert str(exc) == 'wait 5 s between controls'
+    now[0] += 5
+    assert fleet.cooldown() == 0
+    failing = FleetData('http://prometheus', fleet='http://fleet', fleet_token='t', clock=lambda: now[0])
+    failing.http = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(500)))
+    try:
+        run(failing.control('/inject', {}))
+        raise AssertionError('a 500 must raise')
+    except httpx.HTTPStatusError:
+        assert failing.control_pending is False and failing.cooldown() == CONTROL_GAP                 # a failed call still counts
+
+
+def test_limit_why_names_who_set_the_limit_the_rules_limit_inputs_and_reason():
+    from dashboard.control_room import limit_why
+    from dashboard.fleet_data import active_plans
+    raw = {'plan_id': 'p1', 'transformer_id': 'tx-003', 'status': 'ACTIVE', 'trigger': 'WEATHER', 'ambient_temp_c': 46.4,
+           'approved_by': 'OPERATOR', 'thresholds': {'warning_pct': 60.2, 'critical_pct': 71.5},
+           'split': {'home_peak_kw': 45.0, 'ev_budget_kw': 35.0},
+           'agent': {'status': 'decided', 'formula_limit_pct': 82.2, 'reason': 'Home AC <peak> needs margin.'}}
+    short, html = limit_why(active_plans([raw], 0)['tx-003'])
+    assert short.startswith('71.5 % set by AI agent (rules 82.2 %) · heat 46 °C · homes 45 kW reserved, EVs 35 kW')
+    assert 'approved by operator' in html and '&lt;peak&gt;' in html and '/agent' in html
+    assert limit_why(None) == ('', '')
+
+
+def test_throttle_why_names_the_overload_and_the_restore_rule_on_the_charger_node():
+    from dashboard.control_room import loop_topology, throttle_why, throttle_why_html
+    action = dict(transformer_id='tx-004', status='RECOVERY_MONITORING', selected_device_count=10, confirmed_reduction_kw=56)
+    t = dict(managed=True, net=48, capacity=112, utilization=43, meter=22, ev=29)
+    lines = throttle_why(action, t, trigger_pct=88)
+    assert lines[0] == 'Overload at 88 % (under an agent limit)'
+    assert lines[1].startswith('10 lowest-priority chargers slowed by 56 kW')
+    assert lines[2] == 'Restores after 2 calm windows if 48 + 56 kW stays under 106 kW (95.0 %)'
+    assert throttle_why(dict(action, status='COMPLETED'), t) == [] and throttle_why(None, t) == []
+    assert throttle_why(dict(action, status='NEEDS_OPERATOR_REVIEW', reason='acks timed out'), t)[-1] == 'Safe hold: acks timed out'
+    assert 'Why tx-004 is throttled' in throttle_why_html('tx-004', lines) and throttle_why_html('tx-004', []) == ''
+    topo = loop_topology({'tx-004': t}, {'tx-004': 10}, why={'tx-004': lines})
+    node = next(n for n in topo['series'][4]['data'] if n.get('name') == 'tx-004 chargers')
+    assert 'Restores after 2 calm windows' in node['tooltip']['formatter']

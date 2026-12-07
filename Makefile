@@ -122,7 +122,16 @@ copilot:
 copilot-test:
 	$(COPILOT_PYTHON) -m pytest -q tests/copilot
 
-.PHONY: delivery-images delivery-render delivery-scan local-acceptance
+# Planner agent; offline tests, fixture mode needs no cluster.
+PLANNER_PYTHON ?= .tools/planner-venv/bin/python
+.PHONY: planner-test planner-dev
+planner-test:
+	$(PLANNER_PYTHON) -m pytest -q tests/planner
+
+planner-dev:
+	$(PLANNER_PYTHON) -m planner --fixture
+
+.PHONY: delivery-images delivery-render delivery-scan
 delivery-images:
 	.venv/bin/python -m tools.delivery_images
 
@@ -132,5 +141,3 @@ delivery-render:
 delivery-scan:
 	.venv/bin/python -m tools.delivery_checks scan $(if $(IMAGE_INVENTORY),--inventory "$(IMAGE_INVENTORY)")
 
-local-acceptance:
-	.venv/bin/python -m tools.delivery --profile "$(PROFILE)" --name "$(KIND_NAME)"

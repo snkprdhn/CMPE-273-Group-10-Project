@@ -99,6 +99,10 @@ class Registry:
                         # reporting liveness; positive measured rate is charging.
                         snapshot['telemetry'] = dict(observed_at=event['event_time'],
                             current_rate_kw=rate, online=True, charging=rate > 0)
+                        # Optional session fields from the charger: Boost/departure protection.
+                        for field in ('priority', 'departure_time'):
+                            if p.get(field) is not None:
+                                snapshot['telemetry'][field] = p[field]
                 return snapshots
             if not page.devices or page.next_cursor in cursors:
                 raise ValueError('Registry pagination did not advance')

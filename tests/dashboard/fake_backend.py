@@ -247,7 +247,8 @@ def create_app(clock=time.time):
     @app.post('/inject')
     async def inject(request: Request):
         body = await request.json()
-        if body.get('kind') not in ('out_of_order', 'duplicates', 'very_late', 'cloud_cover') or not 5 <= body.get('seconds', 0) <= 300:
+        low, high = (0, 10800) if body.get('kind') == 'heat_wave' else (5, 300)
+        if body.get('kind') not in ('out_of_order', 'duplicates', 'very_late', 'cloud_cover', 'heat_wave') or not low <= body.get('seconds', -1) <= high:
             return JSONResponse({'error': 'invalid injection kind or duration'}, status_code=400)
         bursts[body['kind']] = float(body['seconds'])
         return await status()

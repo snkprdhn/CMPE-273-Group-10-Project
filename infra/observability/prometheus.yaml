@@ -59,7 +59,7 @@ grafana:
     auth.anonymous: {enabled: true, org_name: Main Org., org_role: Viewer}
     security: {allow_embedding: true, cookie_samesite: lax}
     users: {viewers_can_edit: false, allow_sign_up: false}
-    dashboards: {default_home_dashboard_path: /tmp/dashboards/grid-control-room.json}
+    dashboards: {default_home_dashboard_path: /tmp/dashboards/grid-system.json}
 prometheus:
   prometheusSpec:
     image: {registry: quay.io, repository: prometheus/prometheus, tag: v3.2.1}

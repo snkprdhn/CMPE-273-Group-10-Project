@@ -64,6 +64,17 @@ def validate(name, value):
                 or value['capability_version'] < 1
                 or (value['controllable'] and value['device_type'] != 'EV_CHARGER')):
             raise ValueError('CAPABILITY')
+    if name == 'Plan':
+        p = value['payload']
+        if value['correlation_id'] != p['plan_id']:
+            raise ValueError('PLAN_CORRELATION')
+        if value['event_id'] != identity(f"plan-event/{p['plan_id']}/{value['event_type']}"):
+            raise ValueError('PLAN_EVENT_ID')
+        # Plans may only make control more conservative and must expire within six hours.
+        if not p['recovery_pct'] < p['warning_pct'] < p['critical_pct'] <= 95:
+            raise ValueError('PLAN_THRESHOLDS')
+        if not timedelta(0) < instant(p['valid_until']) - instant(p['valid_from']) <= timedelta(hours=6):
+            raise ValueError('PLAN_WINDOW')
     if name == 'Load':
         p = value['payload']
         start, end = instant(p['window_start']), instant(p['window_end'])
@@ -103,6 +114,11 @@ def candidates(snapshots, transformer, now, restoring=False):
 
     Registry v1 does NOT contain current rates or online/charging status. Never
     infer those from maximum_rate_kw. Live observation acquisition is a later gate.
+    A fresh observation may carry the charger's own priority and departure_time;
+    those take precedence over the Registry values. Priority 100 is protected
+    (Boost, or a van at risk of missing departure) and never selected for a new
+    throttle. Restores skip both telemetry rules so a protected charger can
+    always be restored.
     """
     result, seen = [], set()
     for snapshot in snapshots:
@@ -122,12 +138,26 @@ def candidates(snapshots, transformer, now, restoring=False):
         rate = t['current_rate_kw']
         if isinstance(rate, bool) or not isinstance(rate, (int, float)) or not math.isfinite(rate):
             raise ValueError('CURRENT_RATE')
+        priority, departure = t.get('priority'), t.get('departure_time')
+        if priority is not None and (isinstance(priority, bool) or not isinstance(priority, int)
+                                     or not 0 <= priority <= 100):
+            raise ValueError('TELEMETRY_PRIORITY')
+        if departure is not None:
+            validate('Timestamp', departure)
+        priority = d['priority'] if priority is None else priority
+        departure = departure or d.get('departure_time')
         if (t['online'] is not True or (not restoring and t['charging'] is not True)
                 or not 0 <= (now - instant(t['observed_at'])).total_seconds() <= 15
                 or not d['minimum_rate_kw'] <= rate <= d['maximum_rate_kw']
                 or (not restoring and rate <= d['minimum_rate_kw'])):
             continue
-        result.append(dict(d, current_rate_kw=rate))
+        if not restoring and (priority >= 100 or (
+                departure and instant(departure) <= now + timedelta(minutes=5))):
+            continue
+        selected = dict(d, current_rate_kw=rate, priority=priority)
+        if departure:
+            selected['departure_time'] = departure
+        result.append(selected)
     # No departure means least urgent; priority 0 is least important.
     return sorted(result, key=lambda d: (d['priority'],
         -instant(d['departure_time']).timestamp() if d.get('departure_time') else -math.inf, d['device_id']))

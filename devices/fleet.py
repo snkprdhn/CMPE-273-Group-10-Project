@@ -18,11 +18,14 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 from uuid import NAMESPACE_URL, uuid5
 
 from devices.common import bounded_float, METRICS, event, instant, log, monitor, stamp, utc, validate
+from devices.sessions import BoostFull, DRIVER, PROTECTED_PRIORITY, Sessions, VAN
 
 WINDOW = 5
+DISORDER_SECONDS = 8   # < aggregation's 10 s watermark delay (keyed.READY_SECONDS 15 - 5 s window)
 # Per device mix of a transformer: 55% meters, 35% chargers, 10% solar.
 SHARES = (('SMART_METER', 'meter', .55), ('EV_CHARGER', 'ev', .35), ('SOLAR', 'solar', .10))
 METER_KW, EV_BASE_KW, SOLAR_PEAK_KW = 1.0, 3.0, 1.5
@@ -30,6 +33,8 @@ OVERLOAD_SHARE = 1.0    # fraction of a hero's chargers that draw full rate duri
 EV_MIN, EV_MAX = 1.0, 7.2
 CYCLE_SECONDS, OVERLOAD_SECONDS, OVERLOAD_OFFSET = 240, 90, 60
 HERO_UTILIZATION = .54
+# Heat wave AC on managed homes: meters 22 -> 44 kW of 111.9 kW (calm hero ~57 % -> ~78 %, homes alone <= 44 %).
+HEAT_HOME_SCALE = 2.0
 HERO_WAVE, WAVE = .03, .12   # heroes stay steady between incidents so every overload is clean
 
 
@@ -87,23 +92,26 @@ def sun(t):
     return min(1.0, max(.1, .55 + .35 * math.sin(2 * math.pi * t / 1800 + .5)))
 
 
-def offered_kw(device, kind, index, hero, t, window, cycle=CYCLE_SECONDS, length=OVERLOAD_SECONDS, forced=False, solar_scale=1):
+def offered_kw(device, kind, index, hero, t, window, cycle=CYCLE_SECONDS, length=OVERLOAD_SECONDS, forced=False, solar_scale=1, protected=False, home_scale=1):
     """Power the device would draw without any command. Solar is negative."""
     wave = 1 + (HERO_WAVE if hero else WAVE) * math.sin(2 * math.pi * t / 600 + index)
     noise = (frac(device, window) - .5) * .16
     if kind == 'SMART_METER':
-        return round(max(.05, METER_KW * wave * (.8 + .4 * frac(device)) * (1 + noise)), 3)
+        return round(max(.05, METER_KW * home_scale * wave * (.8 + .4 * frac(device)) * (1 + noise)), 3)
     if kind == 'SOLAR':
         return round(-SOLAR_PEAK_KW * sun(t) * solar_scale * (.85 + .3 * frac(device)) * (1 + noise / 2), 3)
     if hero and (forced or overload_active(index - 1, t, cycle, length)) and frac(device, 'overload') < OVERLOAD_SHARE:
         return EV_MAX   # a full-rate evening charge; also keeps the restore target equal to the maximum
+    if hero and protected:
+        return EV_MAX   # protected (priority 100) or boosted: draw the maximum so ETAs projected at it hold
     return round(min(EV_MAX, max(EV_MIN, (2.0 + 2.0 * frac(device)) * wave * (1 + noise))), 3)
 
 
 class Knobs:
     """Fault injection fractions. A timed burst overrides the baseline until it expires."""
     LIMITS = {'late': (0, .5), 'duplicate': (0, .5), 'drop': (0, .1), 'very_late': (0, .2)}
-    BURSTS = {'out_of_order': {'late': .25}, 'duplicates': {'duplicate': .30}, 'very_late': {'very_late': .10}, 'cloud_cover': {}}
+    BURSTS = {'out_of_order': {'late': .25}, 'duplicates': {'duplicate': .30}, 'very_late': {'very_late': .10}, 'cloud_cover': {},
+              'heat_wave': {}}
 
     def __init__(self, late=.01, duplicate=.01, drop=.003, very_late=.001, clock=time.monotonic):
         self.base = dict(late=late, duplicate=duplicate, drop=drop, very_late=very_late)
@@ -111,6 +119,7 @@ class Knobs:
         self.bursts = {}
         self.forced = {}
         self.heroes = ()
+        self.disorder_until = (0, None)   # (clock deadline, ISO UTC) of the timestamp-disorder window
         self.lock = threading.Lock()
 
     def force_overload(self, transformer, seconds):
@@ -133,15 +142,37 @@ class Knobs:
                 self.base[name] = float(value)
 
     def inject(self, kind, seconds):
-        if kind not in self.BURSTS or isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 5 <= seconds <= 300:
-            raise ValueError(f'kind must be one of {", ".join(self.BURSTS)} and seconds must be 5..300')
+        low, high = (0, 10800) if kind == 'heat_wave' else (5, 300)
+        if kind not in self.BURSTS or isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not low <= seconds <= high:
+            raise ValueError(f'kind must be one of {", ".join(self.BURSTS)} and seconds must be 5..300 (heat_wave 0..10800)')
         with self.lock:
-            self.bursts[kind] = self.clock() + seconds
+            if seconds == 0:
+                self.bursts.pop(kind, None)
+            else:
+                self.bursts[kind] = self.clock() + seconds
+
+    def start_disorder(self, seconds):
+        if isinstance(seconds, bool) or not isinstance(seconds, int) or not 10 <= seconds <= 300:
+            raise ValueError('seconds must be an integer 10..300')
+        with self.lock:
+            self.disorder_until = (self.clock() + seconds, stamp(utc() + timedelta(seconds=seconds)))
+        return dict(until=self.disorder_until[1])
+
+    def disorder(self):
+        with self.lock:
+            deadline, until = self.disorder_until
+            active = deadline > self.clock()
+        return dict(active=active, until=until if active else None)
 
     def solar_scale(self, transformer):
         with self.lock:
             covered = transformer in self.heroes[:5] and self.bursts.get('cloud_cover', 0) > self.clock()
         return .2 if covered else 1
+
+    def home_scale(self, transformer):
+        with self.lock:
+            hot = transformer in self.heroes[:5] and self.bursts.get('heat_wave', 0) > self.clock()
+        return HEAT_HOME_SCALE if hot else 1
 
     def current(self):
         with self.lock:
@@ -183,12 +214,15 @@ class FleetEdge:
 class Control(BaseHTTPRequestHandler):
     knobs = None
     token = None
+    sessions = None
 
-    def reply(self, code, body):
+    def reply(self, code, body, headers=()):
         raw = json.dumps(body).encode()
         self.send_response(code)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(raw)))
+        for name, value in headers:
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(raw)
 
@@ -196,10 +230,49 @@ class Control(BaseHTTPRequestHandler):
         return bool(self.token) and self.headers.get('Authorization') == 'Bearer ' + self.token
 
     def do_GET(self):
-        if self.path == '/status' and self.authorized():
-            self.reply(200, self.knobs.status())
-        else:
-            self.reply(404 if self.authorized() else 401, {'error': 'unavailable'})
+        if not self.authorized():
+            return self.reply(401, {'error': 'unavailable'})
+        url = urlsplit(self.path)
+        if url.path == '/status' and not url.query:
+            return self.reply(200, self.knobs.status())
+        if url.path == '/disorder' and not url.query:
+            return self.reply(200, self.knobs.disorder())
+        if self.sessions is None or not url.path.startswith('/sessions'):
+            return self.reply(404, {'error': 'unavailable'})
+        if url.path == '/sessions':
+            try:
+                query = parse_qs(url.query, keep_blank_values=True, strict_parsing=bool(url.query), max_num_fields=4)
+                if set(query) - {'transformer', 'role'} or any(len(v) != 1 for v in query.values()):
+                    raise ValueError('allowed query parameters: transformer, role (once each)')
+                transformer, role = query.get('transformer', [None])[0], query.get('role', [None])[0]
+                if transformer is not None:
+                    validate('Id', transformer)
+                if role is not None and role not in (DRIVER, VAN):
+                    raise ValueError('role must be DRIVER or DEPOT_VAN')
+            except Exception as exc:
+                return self.reply(400, {'error': str(exc).split('\n')[0][:200]})
+            return self.reply(200, {'sessions': self.sessions.list(transformer, role)})
+        device = url.path[len('/sessions/'):] if url.path.startswith('/sessions/') else ''
+        if url.query or device not in self.sessions:
+            return self.reply(404, {'error': 'unknown session'})
+        self.reply(200, self.sessions.get(device))
+
+    def session_post(self, body):
+        if self.sessions is None:
+            return self.reply(404, {'error': 'unknown path'})
+        fields = {'/boost': {'device_id', 'minutes'}, '/ready_by': {'device_id', 'ready_by', 'target_soc_pct'}}[self.path]
+        if not isinstance(body, dict) or set(body) != fields:
+            raise ValueError('body fields must be exactly: ' + ', '.join(sorted(fields)))
+        device = body['device_id']
+        if not isinstance(device, str) or device not in self.sessions:
+            return self.reply(404, {'error': 'unknown session'})
+        try:
+            if self.path == '/boost':
+                return self.reply(200, self.sessions.boost(device, body['minutes']))
+            return self.reply(200, self.sessions.ready_by(device, body['ready_by'], body['target_soc_pct']))
+        except BoostFull as full:
+            self.reply(409, {'error': 'boost slots full', 'retry_after_seconds': full.retry_after},
+                       [('Retry-After', str(full.retry_after))])
 
     def do_POST(self):
         if not self.authorized():
@@ -209,6 +282,12 @@ class Control(BaseHTTPRequestHandler):
             if not 0 < length <= 1024:
                 raise ValueError('body required, at most 1 KiB')
             body = json.loads(self.rfile.read(length))
+            if self.path in ('/boost', '/ready_by'):
+                return self.session_post(body)
+            if self.path == '/disorder':
+                if not isinstance(body, dict) or set(body) != {'seconds'}:
+                    raise ValueError('body fields must be exactly: seconds')
+                return self.reply(200, self.knobs.start_disorder(body['seconds']))
             if self.path == '/inject':
                 self.knobs.inject(body['kind'], body['seconds'])
             elif self.path == '/knobs':
@@ -225,8 +304,8 @@ class Control(BaseHTTPRequestHandler):
         pass
 
 
-def serve_control(knobs, token, port, host='0.0.0.0'):
-    handler = type('Handler', (Control,), dict(knobs=knobs, token=token))
+def serve_control(knobs, token, port, host='0.0.0.0', sessions=None):
+    handler = type('Handler', (Control,), dict(knobs=knobs, token=token, sessions=sessions))
     server = ThreadingHTTPServer((host, port), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
@@ -314,9 +393,10 @@ def main():
     knobs = Knobs(*(float(env.get(f'FLEET_{n.upper()}', v)) for n, v in
                     (('late', .01), ('duplicate', .01), ('drop', .003), ('very_late', .001))))
     knobs.heroes = tuple(heroes)
+    sessions = Sessions([(c['device_id'], c['transformer_id']) for c in capabilities if c['controllable']])
     token = env.get('FLEET_CONTROL_TOKEN')
     if token:
-        serve_control(knobs, token, int(env.get('FLEET_CONTROL_PORT', 8003)))
+        serve_control(knobs, token, int(env.get('FLEET_CONTROL_PORT', 8003)), sessions=sessions)
     stopped = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stopped.set())
@@ -388,6 +468,7 @@ def main():
                     ready.append((at_epoch, generated, device['device_id']))
                 generated += 1
             fractions = knobs.current()
+            disorder = knobs.disorder()['active']
             while ready and ready[0][0] <= wall:
                 at_epoch, window, device = ready.popleft()
                 tx, kind = owner[device], kinds[device]
@@ -397,18 +478,21 @@ def main():
                 ev = kind == 'EV_CHARGER'
                 wanted = offered_kw(device, kind, index, hero and ev, at_epoch, window, cycle, length,
                                     ev and hero and knobs.is_forced(tx),
-                                    solar_scale=knobs.solar_scale(tx) if kind == 'SOLAR' else 1)
+                                    solar_scale=knobs.solar_scale(tx) if kind == 'SOLAR' else 1,
+                                    home_scale=knobs.home_scale(tx) if kind == 'SMART_METER' else 1,
+                                    protected=device in sessions and sessions.priority(device) == PROTECTED_PRIORITY)
                 record_offered(offered_totals, tx, wanted, len(by_tx[tx]))
+                rate = states[device].current()[0] if controlled else None
                 if controlled:
-                    rate = states[device].current()[0]
                     # A commanded limit is what the charger delivers. At the maximum it follows demand.
                     power = rate if rate < EV_MAX - 1e-9 else wanted
-                    extra = dict(current_rate_kw=power, minimum_rate_kw=EV_MIN, priority=1 + int(frac(device) * 3))
-                elif ev:
-                    power = wanted
-                    extra = dict(current_rate_kw=power, minimum_rate_kw=EV_MIN, priority=1 + int(frac(device) * 3))
                 else:
-                    power, extra = wanted, None
+                    power = wanted
+                extra = None
+                if ev:
+                    extra = dict(current_rate_kw=power, minimum_rate_kw=EV_MIN, priority=1 + int(frac(device) * 3))
+                    if device in sessions:   # hero charger: session ID, departure and effective priority
+                        extra.update(sessions.update(device, power, wanted, WINDOW, rate))
                 value = reading(device, kind, tx, boot, window, at, utc(), run, power, extra)
                 if not controlled:
                     roll = rng.random()
@@ -426,10 +510,16 @@ def main():
                     if rng.random() < fractions['duplicate']:
                         publisher.send('grid.telemetry.v1', tx, value)
                         METRICS['fleet_duplicates_injected_total'] += 1
+                if disorder:   # arrives 0..DISORDER_SECONDS after its event time, reordered below
+                    delayed.append((wall + rng.uniform(0, DISORDER_SECONDS), tx, value))
+                    continue
                 publisher.send('grid.telemetry.v1', tx, value)
                 METRICS['fleet_events_total'] += 1
-            for item in [d for d in delayed if d[0] <= wall]:
-                delayed.remove(item)
+            due = [d for d in delayed if d[0] <= wall]
+            delayed[:] = [d for d in delayed if d[0] > wall]
+            if disorder:
+                rng.shuffle(due)
+            for item in due:
                 value = dict(item[2], ingested_at=stamp(utc()))
                 publisher.send('grid.telemetry.v1', item[1], value)
                 METRICS['fleet_events_total'] += 1

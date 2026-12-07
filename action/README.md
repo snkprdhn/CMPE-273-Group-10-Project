@@ -72,6 +72,18 @@ skips database acceptance; that result is insufficient to accept this milestone.
   rate. Insufficient capacity creates an audited review/hold plan and **no
   commands**; it does not silently claim adequate reduction. Reductions below
   the numerical allocation resolution also hold instead of dispatching an empty plan.
+- A fresh charger observation may carry `priority` and `departure_time`; they
+  override the Registry values for ordering. Priority 100 is protected (Boost, or
+  a van that would miss its departure) and an observed departure ≤5 minutes away
+  is excluded, for new throttles only. Restores skip both rules, so a protected
+  charger can always be restored.
+- Planner operating limits arrive on `grid.plan.v1` (scoped by
+  `CONTROL_TRANSFORMERS`, durable inbox consumer `plan`). `plan.approved` writes a
+  new policy version with the plan's warning/critical/recovery thresholds and
+  records `operating_limit`; `plan.released` for that plan, or the first load at or
+  after `valid_until`, writes the defaults back as another version. Expired, stale
+  and duplicate plan events are recorded and change nothing. Active sagas keep the
+  policy they started with.
 - Each load revision enters the inbox atomically with state/outbox. Lower revisions
   and old windows cannot create a second plan. Corrections retain previous history;
   historical corrections conservatively reset recovery evidence. A correction

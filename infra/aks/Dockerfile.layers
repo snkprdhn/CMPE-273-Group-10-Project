@@ -20,18 +20,22 @@ USER flink
 FROM ${ACCEPTANCE_BASE} AS fleet
 USER root
 COPY devices /app/devices
+COPY schemas/v1/bundle.json /app/schemas/v1/bundle.json
 USER 10001:10001
 ENTRYPOINT ["/opt/venv/bin/python", "-m", "devices.fleet"]
 
 FROM ${ACTION_BASE} AS action
 USER root
 COPY action /app/action
+# The base image predates grid.plan.v1; Action validates plans against the current bundle.
+COPY schemas/v1/bundle.json /app/schemas/v1/bundle.json
 USER 10001:10001
 ENTRYPOINT ["/opt/venv/bin/python", "-m", "action.worker"]
 
 FROM ${UI_BASE} AS ui
 USER root
 COPY dashboard /app/dashboard
+COPY schemas/v1/bundle.json /app/schemas/v1/bundle.json
 USER 10001:10001
 
 FROM ${API_BASE} AS api
@@ -47,3 +51,12 @@ COPY devices /app/devices
 USER 10001:10001
 ENTRYPOINT ["/opt/venv/bin/python", "-m", "devices"]
 CMD ["registry", "--registry", "0.0.0.0:50051", "--bind", "0.0.0.0"]
+
+# Planner agent on the api base: it reuses the projection dependencies (planner/requirements.txt adds none)
+# and reads the bundle from Path(planner).parents[1]/schemas/v1/bundle.json unless PLANNER_BUNDLE is set.
+FROM ${API_BASE} AS planner
+USER root
+COPY planner /app/planner
+COPY schemas/v1/bundle.json /app/schemas/v1/bundle.json
+USER 10001:10001
+ENTRYPOINT ["/opt/venv/bin/python", "-m", "planner"]

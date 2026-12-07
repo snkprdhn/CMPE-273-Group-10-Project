@@ -100,30 +100,53 @@ OK = [{'color': 'green', 'value': None}, {'color': 'orange', 'value': 50}, {'col
 LAG_STEPS = [{'color': 'green', 'value': None}, {'color': 'orange', 'value': 500}, {'color': 'red', 'value': 5000}]
 
 
-def control_room():
-    b = Board('grid-control-room', 'Grid control room', 'Fleet demand, per-transformer utilization and automatic actions.', ['grid'])
-    b.stat('Fleet net demand', f'sum({NET})', 'kwatt', width=4, decimals=2)
-    b.stat('Fleet capacity', f'sum({CAP})', 'kwatt', width=4, decimals=2)
-    b.stat('Fleet utilization', f'100 * sum({NET}) / sum({CAP})', 'percent', THRESHOLDS_UTIL, width=4, decimals=0)
-    b.stat('Over 80% load', f'count(({UTIL}) >= 80) or vector(0)', None,
-           [{'color': 'green', 'value': None}, {'color': 'orange', 'value': 3}, {'color': 'red', 'value': 8}], width=4)
-    b.stat('Over 95% load', f'count(({UTIL}) >= 95) or vector(0)', None, [{'color': 'green', 'value': None}, {'color': 'red', 'value': 1}], width=4)
-    b.stat('Active incidents', 'sum(devices_fleet_overload_active) or vector(0)', None,
-           [{'color': 'green', 'value': None}, {'color': 'orange', 'value': 1}], width=4)
-    b.series('Fleet demand by source', [
-        ('sum(max by (transformer) (grid_business_kw{signal="meter_demand_kw"}))', 'Households'),
-        ('sum(max by (transformer) (grid_business_kw{signal="ev_demand_kw"}))', 'EV charging'),
-        ('-sum(max by (transformer) (grid_business_kw{signal="solar_generation_kw"}))', 'Solar generation')],
-        width=12, height=9, unit='kwatt', stack=True, minimum=None, fill=45)
-    b.series('Net load against capacity', [(f'sum({NET})', 'Net load'), (f'sum({CAP})', 'Capacity')], width=12, height=9, unit='kwatt')
-    b.bars('Utilization by transformer, now', UTIL, width=12, height=14, maximum=120)
-    b.series('Managed transformers: utilization', [(HERO_UTIL, '{{transformer}}')], width=12, height=14, unit='percent',
-             thresholds=THRESHOLDS_UTIL, minimum=0, description='tx-001 to tx-005 take part in the automatic control loop.')
-    b.row('Automatic actions')
-    b.series('Demand reduced by throttling', [('max by (transformer) (grid_business_kw{signal="confirmed_reduction_kw"})', '{{transformer}}')],
-             width=12, unit='kwatt', description='Reduction confirmed by the chargers, per managed transformer.')
-    b.series('Action and command outcomes, 5 minute increase', [('sum by (kind, outcome) (increase(grid_domain_outcomes_total[5m]))', '{{kind}} {{outcome}}')],
-             width=12, unit='short')
+NODE_CPU = 'sum by (node) (rate(container_cpu_usage_seconds_total{container!=""}[1m]))'
+NODE_MEM = 'sum by (node) (container_memory_working_set_bytes{container!=""})'
+USE_STEPS = [{'color': 'green', 'value': None}, {'color': 'orange', 'value': 70}, {'color': 'red', 'value': 90}]
+BAD_IF_ANY = [{'color': 'green', 'value': None}, {'color': 'red', 'value': 1}]
+
+
+def alloc(resource):
+    return f'sum by (node) (kube_node_status_allocatable{{resource="{resource}"}})'
+
+
+def requested(resource):
+    return f'sum by (node) (kube_pod_container_resource_requests{{resource="{resource}"}})'
+
+
+def system():
+    b = Board('grid-system', 'System overview', 'AKS nodes, pods, services and the monitoring stack.', ['system'])
+    b.stat('Nodes ready', 'sum(kube_node_status_condition{condition="Ready",status="true"})', None, width=4, spark=False)
+    b.stat('Pods running', 'sum(kube_pod_status_phase{phase="Running"})', None, width=4)
+    b.stat('Pods not ready', 'sum(kube_pod_status_ready{condition="false"}) or vector(0)', None, BAD_IF_ANY, width=4)
+    b.stat('Restarts, last hour', 'sum(increase(kube_pod_container_status_restarts_total[1h])) or vector(0)', None,
+           [{'color': 'green', 'value': None}, {'color': 'orange', 'value': 1}, {'color': 'red', 'value': 5}], width=4, decimals=0)
+    b.stat('Last exit was OOM', 'count(kube_pod_container_status_last_terminated_reason{reason="OOMKilled"}) or vector(0)', None,
+           BAD_IF_ANY, width=4, spark=False, description='Containers whose most recent termination was an out-of-memory kill.')
+    b.stat('Scrape targets down', 'count(up == 0) or vector(0)', None, BAD_IF_ANY, width=4)
+    b.bars('Node CPU used, % of allocatable', f'100 * {NODE_CPU} / {alloc("cpu")}', '{{node}}', width=6, height=6, thresholds=USE_STEPS, maximum=100)
+    b.bars('Node memory used, % of allocatable', f'100 * {NODE_MEM} / {alloc("memory")}', '{{node}}', width=6, height=6, thresholds=USE_STEPS, maximum=100)
+    b.bars('CPU requested, % of allocatable', f'100 * {requested("cpu")} / {alloc("cpu")}', '{{node}}', width=6, height=6, thresholds=USE_STEPS, maximum=100)
+    b.bars('Memory requested, % of allocatable', f'100 * {requested("memory")} / {alloc("memory")}', '{{node}}', width=6, height=6, thresholds=USE_STEPS, maximum=100)
+    b.series('CPU by node, cores', [(NODE_CPU, '{{node}} used'), (alloc('cpu'), '{{node}} allocatable')], width=12, unit='short')
+    b.series('Memory by node', [(NODE_MEM, '{{node}} used'), (alloc('memory'), '{{node}} allocatable')], width=12, unit='bytes')
+    b.row('Workloads')
+    pods = 'container!="",container!="POD"'
+    b.series('Top 10 pods by CPU, cores', [(f'topk(10, sum by (namespace, pod) (rate(container_cpu_usage_seconds_total{{{pods}}}[1m])))', '{{pod}}')], width=12, unit='short')
+    b.series('Top 10 pods by memory', [(f'topk(10, sum by (namespace, pod) (container_memory_working_set_bytes{{{pods}}}))', '{{pod}}')], width=12, unit='bytes')
+    b.series('Memory used, % of limit (top 10)', [(
+        f'topk(10, 100 * sum by (namespace, pod) (container_memory_working_set_bytes{{{pods}}})'
+        ' / sum by (namespace, pod) (kube_pod_container_resource_limits{resource="memory"}))', '{{pod}}')],
+        width=12, unit='percent', thresholds=USE_STEPS, description='A pod near 100 % is about to be OOM-killed.')
+    b.series('Network by namespace (receive up, transmit down)', [
+        ('sum by (namespace) (rate(container_network_receive_bytes_total[1m]))', '{{namespace}} rx'),
+        ('-sum by (namespace) (rate(container_network_transmit_bytes_total[1m]))', '{{namespace}} tx')], width=12, unit='Bps', minimum=None)
+    b.row('Monitoring stack')
+    b.bars('Scrape targets up', 'min by (job) (up)', '{{job}}', width=8, height=8, unit='none',
+           thresholds=[{'color': 'red', 'value': None}, {'color': 'green', 'value': 1}], maximum=1)
+    b.series('Prometheus active series', [('sum(prometheus_tsdb_head_series)', 'series')], width=8, unit='short')
+    b.series('Samples ingested per second', [('sum(rate(prometheus_tsdb_head_samples_appended_total[1m]))', 'Prometheus'),
+                                             ('sum(rate(otelcol_exporter_sent_metric_points[1m]))', 'OTel collector export')], width=8, unit='ops')
     return b
 
 
@@ -142,13 +165,26 @@ def pipeline():
                             (f'sum(rate(kafka_topic_partition_current_offset{{{LOADS}}}[30s])) * 10', 'load windows x10')],
              width=12, unit='ops')
     b.series('Consumer lag by service', [(f'sum by (consumergroup) ({SERVICE_LAG})', '{{consumergroup}}')], width=12, unit='short')
-    b.row('Flink')
+    b.row('Flink runtime')
+    b.stat('Task slots used', 'max(flink_jobmanager_taskSlotsTotal) - max(flink_jobmanager_taskSlotsAvailable)', None, width=4, spark=False)
+    b.stat('Job restarts', 'max(flink_jobmanager_job_numRestarts)', None, [{'color': 'green', 'value': None}, {'color': 'orange', 'value': 1}], width=4, spark=False)
+    b.stat('Job uptime', 'max(flink_jobmanager_job_uptime)', 'ms', width=4, spark=False)
+    b.stat('Completed checkpoints', 'max(flink_jobmanager_job_numberOfCompletedCheckpoints)', None, width=4, spark=False)
+    b.stat('Records in / sec', 'sum(flink_taskmanager_job_task_numRecordsInPerSecond)', 'ops', width=4, decimals=0)
+    b.stat('Bytes in / sec', 'sum(flink_taskmanager_job_task_numBytesInPerSecond)', 'Bps', width=4)
     b.series('Task busy and backpressure, % of time', [
         ('max(flink_taskmanager_job_task_busyTimeMsPerSecond) / 10', 'busy'),
         ('max(flink_taskmanager_job_task_backPressuredTimeMsPerSecond) / 10', 'backpressured')], width=8, unit='percent')
+    b.series('JVM heap', [('sum(flink_taskmanager_Status_JVM_Memory_Heap_Used)', 'taskmanager used'),
+                          ('sum(flink_taskmanager_Status_JVM_Memory_Heap_Max)', 'taskmanager max'),
+                          ('sum(flink_jobmanager_Status_JVM_Memory_Heap_Used)', 'jobmanager used')], width=8, unit='bytes')
+    b.series('GC time, ms per second', [('sum(flink_taskmanager_Status_JVM_GarbageCollector_All_TimeMsPerSecond)', 'taskmanager'),
+                                        ('sum(flink_jobmanager_Status_JVM_GarbageCollector_All_TimeMsPerSecond)', 'jobmanager')], width=8, unit='ms')
     b.series('Checkpoint duration', [('max(flink_jobmanager_job_lastCheckpointDuration)', 'last checkpoint')], width=8, unit='ms')
     b.series('Checkpoint state size', [('max(flink_jobmanager_job_lastCheckpointSize)', 'size')], width=8, unit='bytes',
              description='Window-scoped deduplication keeps this flat however long the run lasts.')
+    b.series('JVM CPU load', [('100 * max(flink_taskmanager_Status_JVM_CPU_Load)', 'taskmanager'),
+                              ('100 * max(flink_jobmanager_Status_JVM_CPU_Load)', 'jobmanager')], width=8, unit='percent')
     b.row('Correctness: out-of-order, duplicate and late data')
     b.series('Duplicates dropped, per minute', [('sum(increase(flink_taskmanager_job_task_operator_duplicates[1m]))', 'duplicates')], width=6)
     b.series('Late events accepted (windows corrected)', [('sum(increase(flink_taskmanager_job_task_operator_corrections[1m]))', 'window corrections')], width=6)
@@ -168,23 +204,39 @@ def pipeline():
 
 
 def kafka():
-    b = Board('grid-kafka', 'Kafka', 'Topics, partitions, retention and broker health (one broker on the student cluster).', ['kafka'])
-    b.stat('Brokers', 'max(kafka_brokers)', None, [{'color': 'red', 'value': None}, {'color': 'green', 'value': 1}], width=4, spark=False)
-    b.stat('Online partitions', 'count(kafka_topic_partition_leader >= 0) or vector(0)', None, width=4, spark=False)
-    b.stat('Under-replicated', 'sum(kafka_topic_partition_under_replicated_partition) or vector(0)', None,
-           [{'color': 'green', 'value': None}, {'color': 'red', 'value': 1}], width=4, spark=False,
-           description='Zero on one broker by definition. Replication across three brokers was verified on the local cluster.')
-    b.stat('Telemetry retained', f'sum(kafka_topic_partition_current_offset{{{TELEMETRY}}} - kafka_topic_partition_oldest_offset{{{TELEMETRY}}})', 'short', width=4, decimals=0)
-    b.stat('Retention window',
-           f'sum(kafka_topic_partition_current_offset{{{TELEMETRY}}} - kafka_topic_partition_oldest_offset{{{TELEMETRY}}}) / sum(rate(kafka_topic_partition_current_offset{{{TELEMETRY}}}[5m])) / 60',
-           'm', width=4, decimals=0, description='Old records are deleted by time and by size, so the volume never fills.')
-    b.stat('Kafka volume used', '100 * kubelet_volume_stats_used_bytes{persistentvolumeclaim="data-0-grid-brokers-0"} / kubelet_volume_stats_capacity_bytes{persistentvolumeclaim="data-0-grid-brokers-0"}',
-           'percent', [{'color': 'green', 'value': None}, {'color': 'orange', 'value': 70}, {'color': 'red', 'value': 85}], width=4, decimals=0)
+    b = Board('grid-kafka', 'Kafka', 'Three brokers: replication, leaders, consumer groups, topics and retention.', ['kafka'])
+    broker_pods = 'namespace="platform",pod=~"grid-brokers-.*|grid-replicas-.*",container="kafka"'
+    b.stat('Brokers', 'max(kafka_brokers)', None, [{'color': 'red', 'value': None}, {'color': 'orange', 'value': 2}, {'color': 'green', 'value': 3}], width=4, spark=False)
+    b.stat('Partitions', 'sum(kafka_topic_partitions)', None, width=4, spark=False)
+    b.stat('Under-replicated', 'sum(kafka_topic_partition_under_replicated_partition) or vector(0)', None, BAD_IF_ANY, width=4,
+           description='Partitions with fewer in-sync copies than replicas. Rises during a broker restart, back to 0 when it rejoins.')
+    b.stat('In-sync replicas', '100 * sum(kafka_topic_partition_in_sync_replica) / sum(kafka_topic_partition_replicas)', 'percent',
+           [{'color': 'red', 'value': None}, {'color': 'orange', 'value': 67}, {'color': 'green', 'value': 100}], width=4, decimals=0)
+    b.stat('Non-preferred leaders', 'count(kafka_topic_partition_leader_is_preferred == 0) or vector(0)', None,
+           [{'color': 'green', 'value': None}, {'color': 'orange', 'value': 1}], width=4,
+           description='Partitions led by a broker other than their preferred one, usually right after a failover.')
+    b.stat('Total consumer lag', 'sum(kafka_consumergroup_lag) or vector(0)', None, LAG_STEPS, width=4, decimals=0)
+    b.bars('Partition leaders per broker', 'count_values("broker", kafka_topic_partition_leader)', 'broker {{broker}}', width=8, height=8,
+           unit='none', thresholds=[{'color': 'blue', 'value': None}])
+    b.bars('Broker volume used, percent',
+           '100 * kubelet_volume_stats_used_bytes{persistentvolumeclaim=~"data-0-grid-.*"} / kubelet_volume_stats_capacity_bytes{persistentvolumeclaim=~"data-0-grid-.*"}',
+           '{{persistentvolumeclaim}}', width=8, height=8, thresholds=USE_STEPS, maximum=100)
+    b.bars('Consumer group members', 'max by (consumergroup) (kafka_consumergroup_members)', '{{consumergroup}}', width=8, height=8,
+           unit='none', thresholds=[{'color': 'blue', 'value': None}])  # Flink assigns partitions itself, so its group shows 0 members
+    b.series('Replication health', [('sum(kafka_topic_partition_under_replicated_partition)', 'under-replicated'),
+                                    ('sum(kafka_topic_partition_replicas) - sum(kafka_topic_partition_in_sync_replica)', 'missing in-sync copies')],
+             width=12, unit='short', description='The broker-kill drill shows up here as a spike that returns to zero.')
+    b.series('Consumer lag by group', [('sum by (consumergroup) (kafka_consumergroup_lag)', '{{consumergroup}}')], width=12, unit='short')
+    b.series('Broker CPU, cores', [(f'sum by (pod) (rate(container_cpu_usage_seconds_total{{{broker_pods}}}[1m]))', '{{pod}}')], width=12, unit='short')
+    b.series('Broker memory', [(f'sum by (pod) (container_memory_working_set_bytes{{{broker_pods}}})', '{{pod}}')], width=12, unit='bytes')
+    b.row('Topics')
     b.series('Messages per second by topic', [('sum by (topic) (rate(kafka_topic_partition_current_offset[1m]))', '{{topic}}')], width=12, unit='ops')
     b.series('Telemetry per partition', [(f'sum by (partition) (rate(kafka_topic_partition_current_offset{{{TELEMETRY}}}[1m]))', 'partition {{partition}}')], width=12, unit='ops',
              description='Records are keyed by transformer, so each transformer stays in one partition and keeps its order.')
     b.series('Records retained by topic', [('sum by (topic) (kafka_topic_partition_current_offset - kafka_topic_partition_oldest_offset)', '{{topic}}')], width=12, unit='short')
-    b.series('Oldest offset moves forward (rolling deletion)', [(f'sum(kafka_topic_partition_oldest_offset{{{TELEMETRY}}})', 'oldest telemetry offset')], width=12, unit='short', minimum=None)
+    b.series('Telemetry retention window, minutes', [(
+        f'sum(kafka_topic_partition_current_offset{{{TELEMETRY}}} - kafka_topic_partition_oldest_offset{{{TELEMETRY}}}) / sum(rate(kafka_topic_partition_current_offset{{{TELEMETRY}}}[5m])) / 60', 'telemetry')],
+        width=12, unit='m', description='Old records are deleted by time and by size, so the volume never fills.')
     return b
 
 
@@ -219,7 +271,7 @@ def storage():
     return b
 
 
-BOARDS = [control_room, pipeline, kafka, platform, storage]
+BOARDS = [system, kafka, pipeline, platform, storage]
 
 
 def dashboards():

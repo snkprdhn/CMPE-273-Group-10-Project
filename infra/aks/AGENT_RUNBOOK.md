@@ -113,7 +113,7 @@ checkpoint disk is ReadWriteOnce.
 |---|---|---|
 | Fleet | `Deployment/fleet`, [fleet.yaml](fleet.yaml) | 25 transformers x 40 devices, 200 events/s, five managed transformers. Control port 8003 (token in Secret `fleet-control`). |
 | Control room | `https://<host>/` and `/live`, `/operator` for the console | `DASHBOARD_HOME=live` makes `/` the control room. |
-| Grafana | `https://<host>/grafana/` | Anonymous Viewer, five dashboards from `observability/demo_dashboards.py`, route in [edge.yaml](edge.yaml). |
+| Grafana | `https://<host>/grafana/` | Anonymous Viewer, five dashboards from `observability/demo_dashboards.py` (home: System overview, set as the org home dashboard), route in [edge.yaml](edge.yaml). |
 | Action scope | `CONTROL_TRANSFORMERS`, `ACTION_AUTO_COMPENSATE` | Held plans are retried with approved compensation. |
 | Projection scope | `PROJECTION_SCOPE=context` | Managed inventory only. Add transformers with `tools.fleet_context` and `projection.live_context` (about 24 chargers per Registry call). |
 
@@ -122,7 +122,7 @@ The pending projection split uses a newly built `api` image digest for both cont
 Build and roll out a code change with source-only layers over the published digests (no emulated dependency build):
 
 ```bash
-infra/aks/build-layer.sh <fleet|aggregation|action|ui|api|registry> <tag>      # builds, pushes, records the digest
+infra/aks/build-layer.sh <fleet|aggregation|action|ui|api|registry|planner> <tag>  # builds, pushes, records the digest
 .venv/bin/python -m tools.aks_demo render Deployment/ui                # inspect what will be applied
 .venv/bin/python -m tools.aks_demo apply Deployment/ui                 # scoped apply by digest
 .venv/bin/python -m tools.demo_check                                   # read-only checklist, exit 1 on a failure
@@ -134,9 +134,34 @@ rebuild the `aggregation` layer, set `FLEET_TRANSFORMERS`, `FLEET_DEVICES`, `FLE
 `GRID_TRANSFORMERS` (`telemetry-runtime` and the Flink pod environment) and publish context for new managed transformers with `tools.fleet_context`.
 Flink handled about 1,100 records/s on its node, so keep devices x (1 / 5 s) under about 700 events/s.
 
+Kafka transactional state: each Flink exactly-once sink takes a new transactional ID per checkpoint (`agg-fleet-v1-<sink>--<subtask>-<checkpoint>`,
+3 sinks x 2 subtasks every 2 s). With the 7-day default, about 2 M IDs filled the 768m broker heap on 2026-12-04 and Flink failed on
+`InitProducerId` timeouts. The base Kafka config now expires transactional and producer IDs after one hour (cleanup every 10 minutes); the AKS
+broker runs a 1280m heap with a 2 GiB limit. Apply with `tools.aks_demo apply Kafka/grid KafkaNodePool/brokers` (rolls the broker), then
+restart Flink with suspend and resume as below. Avoid `kafka-*.sh` execs into the broker: each starts a JVM inside the broker's memory limit.
+
 Keep the previous digest (`.tools/aks-demo/ui-previous-image.txt` and the other `*-previous-image` notes) and roll back with `kubectl set image`.
 Do not restart Action, PostgreSQL or Kafka during the demonstration: the closed loop recovers by itself, but a held plan takes about a minute to retry.
 A Flink spec change restarts the job statelessly; open windows are re-emitted and Action keeps the first copy.
+
+#### Planner rollout
+
+Not yet executed. Verify the target, spending limit and budget first, and record the current `action`, `fleet` and `ui` digests as rollback notes. The topic must exist before the new Action image starts: Action subscribes to `grid.plan.v1`, and Kafka auto topic creation is off.
+
+```bash
+k() { .venv/bin/kubectl --kubeconfig .tools/aks-review/kubeconfig --context smart-grid-aks-review -n platform "$@"; }
+k create secret generic planner-runtime --from-literal=PLANNER_TOKEN=$(openssl rand -hex 24) \
+  --from-file=OPENROUTER_API_KEY=.tools/secrets/openrouter.key              # key file stays local and ignored
+.venv/bin/python -m tools.aks_demo apply KafkaTopic/plan                   # integration-kind.grid.plan.v1
+for t in planner action fleet ui; do infra/aks/build-layer.sh "$t" <tag>; done
+.venv/bin/python -m tools.aks_demo apply planner                           # Deployment, Service, platform NetworkPolicies
+.venv/bin/python -m tools.aks_demo render NetworkPolicy/prometheus-planner-ingress \
+  | .venv/bin/kubectl --kubeconfig .tools/aks-review/kubeconfig --context smart-grid-aks-review apply -f -   # observability namespace
+.venv/bin/python -m tools.aks_demo apply Deployment/action Deployment/fleet Deployment/ui
+.venv/bin/python -m tools.demo_check
+```
+
+`tools.aks_demo apply` always passes `-n platform`, so the Prometheus ingress rule, which lives in `observability`, is applied separately. Without `OPENROUTER_API_KEY` the planner uses its template explanations. Roll back by scaling `Deployment/planner` to 0 and restoring the previous Action, fleet and UI digests. Release active plans before rolling Action back: the previous Action image does not expire operating limits, so a lowered policy would stay in force.
 
 Rules learned from restarts on this cluster:
 
@@ -209,10 +234,11 @@ make delivery-render
 DOCKER_DEFAULT_PLATFORM=linux/amd64 .venv/bin/python -m tools.delivery_images \
   --repository smart-grid-aks-review --inventory "$REVIEW_DIR/images.json"
 .venv/bin/python -m tools.aks_review publish --registry "$REVIEW_REGISTRY"
-for stage in install deploy verify; do
+for stage in install deploy; do
   .venv/bin/python -m tools.aks_review "$stage" --registry "$REVIEW_REGISTRY" \
     --host "$REVIEW_HOST" || break
 done
+KUBECONFIG="$REVIEW_DIR/kubeconfig" .venv/bin/python -m tools.demo_check
 ```
 
 ## 4. Update an existing review after a code change
@@ -307,7 +333,7 @@ k exec grid-connect-connect-0 -- curl -fsS --max-time 5 \
   `k annotate kafkaconnector integration-kind strimzi.io/restart-task=0 --overwrite`,
   then recheck REST status. The previously verified recovery used the
   existing replication slot after a PostgreSQL connectivity timeout.
-- In a fresh browser open `/` and `/live` (KPI strip, heat map, action feed), `/operator` (Flow Map, Alerts & actions) and `/grafana/d/grid-control-room`. Trigger an overload on `tx-003` from the fault panel and watch the action go from plan to restore. `tools.demo_check` covers the same ground without a browser.
+- In a fresh browser open `/` and `/live` (KPI strip, heat map, action feed), `/operator` (Flow Map, Alerts & actions) and `/grafana/` (System overview home). Trigger an overload on `tx-003` from the fault panel and watch the action go from plan to restore. `tools.demo_check` covers the same ground without a browser.
 - If a targeted rollout fails, capture the failure and restore the exact
   previous digest, then rerun readiness and the hosted smoke path. For UI use
   `k set image deployment/ui "ui=$(cat "$REVIEW_DIR/$rev-previous-image")"`
@@ -315,9 +341,8 @@ k exec grid-connect-connect-0 -- curl -fsS --max-time 5 \
   For changes with schema or state effects, use the approved rollback plan
   before reverting the binary. Do not reset volumes to recover a rollout.
 - Record test commands/results, both image digests, any incidents and remaining
-  limitations. Avoid replaying the seeded simulator or running the full
-  `tools.aks_review verify` / `recover` on an active review without explicit
-  approval for those disruptions. Ask before deleting Azure resources.
+  limitations. Avoid replaying the seeded simulator or restarting workloads on an active
+  review without explicit approval for those disruptions. Ask before deleting Azure resources.
 
 The primary implementation references are
 [tools/aks_review.py](../../tools/aks_review.py),

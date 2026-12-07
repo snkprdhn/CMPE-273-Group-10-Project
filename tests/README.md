@@ -13,6 +13,6 @@ Every component has an isolated test environment (`.tools/<component>-venv`, or 
 | Dashboard | `make dashboard-test` | NiceGUI pages in Chromium (Playwright), control room, client. See [dashboard](../dashboard/README.md). |
 | Investigator | `make copilot-test` | Bounded read-only tools, citations, authorization. |
 | Observability | `make observability-test` | Telemetry, dashboards, Flink tracing, evidence packet. |
-| Tooling | `.venv/bin/python -m pytest -q tests/test_*.py` | Kind rendering, delivery, load tools, documentation links. |
+| Tooling | `.venv/bin/python -m pytest -q tests/test_*.py` | Kind rendering, manifest checks, integration evidence, documentation links. |
 
-Live and cluster acceptance (kind) is `make local-acceptance`. The hosted AKS checks are `tools.demo_check` and the runbook in [infra/aks](../infra/aks/AGENT_RUNBOOK.md). Reference replay of the contract fixtures is an offline specification. It does not establish Kafka recovery, persistent fencing or workload performance, which the live suites measure.
+Live cluster acceptance (kind) is `make kind-smoke`. The hosted AKS checks are `tools.demo_check` and the runbook in [infra/aks](../infra/aks/AGENT_RUNBOOK.md). Reference replay of the contract fixtures is an offline specification. It does not establish Kafka recovery, persistent fencing or workload performance, which the live suites measure.

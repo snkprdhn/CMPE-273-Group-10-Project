@@ -3664,6 +3664,155 @@
           "additionalProperties": false
         }
       ]
+    },
+    "PlanPayload": {
+      "description": "Planner operating-limit plan. Approved plans can only lower Action thresholds (more conservative control).",
+      "type": "object",
+      "properties": {
+        "plan_id": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "transformer_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "kind": {
+          "const": "OPERATING_LIMIT"
+        },
+        "trigger": {
+          "type": "string",
+          "enum": [
+            "WEATHER",
+            "PATTERN",
+            "OPERATOR"
+          ]
+        },
+        "valid_from": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "valid_until": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "rating_factor": {
+          "type": "number",
+          "minimum": 0.5,
+          "maximum": 1
+        },
+        "ambient_temp_c": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": -60,
+              "maximum": 70
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-unit": "degC"
+        },
+        "warning_pct": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 95,
+          "x-unit": "percent"
+        },
+        "critical_pct": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 95,
+          "x-unit": "percent"
+        },
+        "recovery_pct": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 95,
+          "x-unit": "percent"
+        },
+        "approved_by": {
+          "type": "string",
+          "enum": [
+            "OPERATOR",
+            "AUTO"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 500
+        }
+      },
+      "required": [
+        "plan_id",
+        "transformer_id",
+        "kind",
+        "trigger",
+        "valid_from",
+        "valid_until",
+        "rating_factor",
+        "ambient_temp_c",
+        "warning_pct",
+        "critical_pct",
+        "recovery_pct",
+        "approved_by",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "Plan": {
+      "type": "object",
+      "properties": {
+        "event_id": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "event_type": {
+          "type": "string",
+          "enum": [
+            "plan.approved",
+            "plan.released"
+          ]
+        },
+        "schema_version": {
+          "const": 1
+        },
+        "source": {
+          "$ref": "#/$defs/Id"
+        },
+        "event_time": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "ingested_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "correlation_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "causation_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "payload": {
+          "$ref": "#/$defs/PlanPayload"
+        }
+      },
+      "required": [
+        "event_id",
+        "event_type",
+        "schema_version",
+        "source",
+        "event_time",
+        "ingested_at",
+        "correlation_id",
+        "causation_id",
+        "payload"
+      ],
+      "additionalProperties": true,
+      "x-topic": "grid.plan.v1",
+      "x-partition-key": "transformer_id"
     }
   },
   "x-events": {
@@ -3674,6 +3823,7 @@
     "grid.charger-command.v1": "Command",
     "grid.command-result.v1": "Result",
     "grid.telemetry.late.v1": "Late",
-    "grid.telemetry.dlq.v1": "Dlq"
+    "grid.telemetry.dlq.v1": "Dlq",
+    "grid.plan.v1": "Plan"
   }
 }

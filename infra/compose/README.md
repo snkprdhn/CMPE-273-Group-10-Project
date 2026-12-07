@@ -98,6 +98,7 @@ existing topics/partition counts during ordered scenarios. Use reset for clean d
 | `grid.alert.v1`, `grid.action.v1` | Action | `local-dev.projection.events.v1` (projection) |
 | `grid.charger-command.v1` | Action | `local-dev.simulator.<device-id>.commands.v1` (devices; filter own device) |
 | `grid.command-result.v1` | Simulators | `local-dev.control.results.v1` (Action), `local-dev.projection.events.v1` (projection) |
+| `grid.plan.v1` | Planner | Action control group (operating limits) |
 | `grid.telemetry.late.v1`, `grid.telemetry.dlq.v1` | Aggregation | `local-dev.diagnostics.<run-id>` (devices) |
 
 Registry has no event consumer group in v1. Copilot has no Kafka credentials/group;

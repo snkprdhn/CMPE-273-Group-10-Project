@@ -65,7 +65,7 @@ def test_clicking_a_node_selects_it_and_fetches_its_loads_immediately(page, serv
     expect(detail).to_have_attribute('aria-label', re.compile('tx-003 +load and actions'))
     httpx.post(BACKEND + '/_delay', params=dict(seconds=1.5), trust_env=False)
     before = len([r for r in backend_log() if r['path'].endswith('/tx-004/loads')])
-    click_node(page, topology, charts.STAGE_X['transformer'], 94 - 3 * 88 / 7)        # tx-004: fourth of eight nodes
+    click_node(page, topology, charts.STAGE_X['transformer'], 94 - 3 * 88 / 4)        # tx-004: fourth of the five managed nodes
     expect(page.get_by_text('Loading history…')).to_be_visible(timeout=1500)
     expect(detail).to_have_attribute('aria-label', re.compile('tx-004 +load and actions'))
     assert len([r for r in backend_log() if r['path'].endswith('/tx-004/loads')]) == before + 1     # fetched on the click, not on a later tick
@@ -94,10 +94,16 @@ def test_ev_rush_overloads_the_chosen_transformer_and_the_pipeline_reacts(page, 
     expect(detail).to_have_attribute('aria-label', re.compile('tx-001 +load and actions'), timeout=5000)
     sent = [r for r in backend_log() if r['method'] == 'POST' and r['path'] in ('/overload', '/inject')]
     assert sent[-1]['path'] == '/overload' and json.loads(sent[-1]['body']) == {'transformer': 'tx-001', 'seconds': 90}
-    # A second control inside the rate-limit window is refused, visibly.
-    page.get_by_role('button', name='Delayed packets', exact=True).click()
-    expect(page.get_by_text('Not sent: wait a few seconds between controls')).to_be_visible(timeout=5000)
+    # Quick consecutive clicks cannot get lost: the dock is disabled with a countdown until the next control is allowed.
+    delayed = page.get_by_role('button', name='Delayed packets', exact=True)
+    expect(delayed).to_be_disabled()
+    expect(page.get_by_role('button', name='6 PM EV rush (tx-001)')).to_be_disabled()
+    expect(page.locator('.cr-cool')).to_have_text(re.compile(r'next control in [1-8] s'))
+    delayed.click(force=True)                                                       # a click on the disabled button does nothing
+    page.wait_for_timeout(300)
     assert len([r for r in backend_log() if r['path'] == '/inject']) == 0
+    expect(delayed).to_be_enabled(timeout=10000)
+    expect(page.locator('.cr-cool')).to_have_text('')
     # The overload shows up as a critical node, then the Action service throttles it and the numbers move.
     topology = page.locator('.nicegui-echart').nth(1)
     expect(topology).to_have_attribute('aria-label', re.compile(r'the data for tx-001 is 37, [\d.]+, 120'), timeout=15000)
@@ -197,6 +203,21 @@ def test_saga_stepper_follows_the_selected_transformer_and_idles_otherwise(page,
     expect(page.get_by_text('Monitoring tx-004: no active incident')).to_be_visible()
 
 
+def test_tx_query_preselects_and_a_map_marker_selects_a_transformer(page, servers):
+    page.set_viewport_size({'width': 1440, 'height': 900})
+    page.goto(UI + '/live?tx=tx-004')
+    stepper = page.locator('.cr-saga')
+    expect(stepper).to_have_attribute('aria-label', 'Control saga for tx-004', timeout=8000)
+    page.get_by_role('tab', name='Map').click()
+    markers = page.locator('.cr-map .leaflet-marker-pane path.leaflet-interactive')
+    expect(markers).to_have_count(25, timeout=8000)
+    markers.first.click(force=True)                                      # layers are added in id order: tx-001
+    expect(page.locator('.cr-map-side .pa-chip.tx')).to_have_text('tx-001', timeout=8000)
+    expect(page.locator('.cr-map-side').get_by_text(re.compile(r'\d+ % of \d+ kW'))).to_be_visible()
+    page.get_by_role('tab', name='Grid operations').click()
+    expect(stepper).to_have_attribute('aria-label', 'Control saga for tx-001', timeout=8000)
+
+
 def fits(page, width, height, columns):
     page.set_viewport_size({'width': width, 'height': height})
     page.goto(UI + '/live')
@@ -223,8 +244,8 @@ def test_core_view_fits_above_the_fold_at_1280x720(page, servers):
 def test_the_four_tabs_share_the_header_and_the_dock(page, servers):
     live(page)
     tabs = page.get_by_role('tab')
-    expect(tabs).to_have_text(['Grid operations', 'Transformers (25)', 'Devices (1,000)', 'Pipeline health'])
-    for name in ('Transformers (25)', 'Devices (1,000)', 'Pipeline health', 'Grid operations'):
+    expect(tabs).to_have_text(['Grid operations', 'Map', 'Transformers (25)', 'Devices (1,000)', 'Pipeline health'])
+    for name in ('Map', 'Transformers (25)', 'Devices (1,000)', 'Pipeline health', 'Grid operations'):
         tabs.filter(has_text=name).click()
         expect(page.locator('#kpi-load')).to_be_visible()
         expect(page.locator('#kpi-throttled')).to_contain_text('/70')
@@ -237,7 +258,7 @@ def row_ids(page):
 
 def test_view_all_link_opens_the_transformer_table_and_a_row_opens_its_detail(page, servers):
     live(page)
-    page.get_by_role('button', name='View all 25 transformers →').click()
+    page.get_by_role('button', name=re.compile(r'^\+20 others')).click()             # the unmanaged transformers left out of the topology
     expect(page.get_by_role('tab', name='Transformers (25)')).to_have_attribute('aria-selected', 'true')
     expect(page.get_by_role('heading', name='All transformers')).to_be_visible()
     for label in ('ID', 'Band', 'Utilization %', 'Net kW', 'EV kW', 'Meter kW', 'Solar kW', 'Capacity kW', 'Managed', 'Saga status', 'Throttled', 'Coverage %'):
@@ -275,7 +296,7 @@ def test_devices_tab_lists_the_70_chargers_and_proves_priority_protection(page, 
     page.get_by_role('tab', name='Devices (1,000)').click()
     expect(page.get_by_text('930 monitor-only devices are aggregated per transformer; 70 controllable EV chargers are tracked individually below.')).to_be_visible(timeout=8000)
     expect(page.get_by_text('Throttled 10 · Spared 2 · Normal 58 · 70 chargers')).to_be_visible(timeout=15000)
-    for label in ('Device ID', 'Transformer', 'Priority', 'Departure (UTC)', 'Rate (now / max kW)', 'Min kW', 'Last command', 'State', 'Freshness'):
+    for label in ('Device ID', 'Transformer', 'Priority', 'Departure (PT)', 'Rate (now / max kW)', 'Min kW', 'Last command', 'State', 'Freshness'):
         expect(page.locator('th', has_text=label).first).to_be_visible()
     expect(page.locator('th', has_text='Good')).to_be_visible()
     state = page.get_by_role('combobox', name='State')
@@ -310,11 +331,15 @@ def test_the_rush_button_keeps_naming_the_transformer_it_just_hit(page, servers)
 def test_the_automatic_rush_target_stays_after_the_click_and_a_row_opens_in_view(page, servers):
     live(page)
     button = page.get_by_role('button', name=re.compile(r'6 PM EV rush \(tx-00\d\)'))
-    expect(button).to_have_text(re.compile('tx-001'))
+    expect(button).to_have_text(re.compile('tx-003'))                                       # no agent plan: the selected (followed) transformer
+    page.get_by_role('combobox', name='Transformer', exact=True).click()
+    page.get_by_role('option', name='tx-002').click()
+    expect(button).to_have_text(re.compile('tx-002'), timeout=5000)                         # follows the selection
     button.click()
-    expect(page.get_by_text('Sent: 6 PM EV rush on tx-001 for 90 s.')).to_be_visible(timeout=5000)
+    expect(page.get_by_text('Sent: 6 PM EV rush on tx-002 for 90 s.')).to_be_visible(timeout=5000)
+    page.get_by_role('button', name='Follow incidents').click()
     page.wait_for_timeout(9000)
-    expect(button).to_have_text(re.compile('tx-001'))                                       # tx-001 is busy now, but the button must not relabel
+    expect(button).to_have_text(re.compile('tx-002'))                                       # tx-002 is busy now, but the button must not relabel
     page.set_viewport_size({'width': 1440, 'height': 900})
     page.get_by_role('tab', name='Transformers (25)').click()
     page.locator('.q-table tbody tr', has_text='tx-004').click()

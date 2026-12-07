@@ -1,6 +1,6 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
-resources: [../hosted, edge.yaml, benchmark-policies.yaml, fleet.yaml]
+resources: [../hosted, edge.yaml, benchmark-policies.yaml, fleet.yaml, planner.yaml, chaos.yaml, kafka-replicas.yaml]
 patches:
   # ── Storage: use AKS Standard SSD for Kafka and checkpoint PVCs ──────────────
   - target: {kind: KafkaNodePool, name: brokers}
@@ -111,6 +111,32 @@ patches:
       - op: add
         path: /spec/template/spec/containers/0/env/-
         value: {name: COPILOT_URL, value: ""}
+      # Planner agent API (server-side token; browsers never see it) and the public driver page for the QR code.
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: PLANNER_URL, value: "http://planner:8090"}
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: PLANNER_TOKEN
+          valueFrom:
+            secretKeyRef: {name: planner-runtime, key: PLANNER_TOKEN, optional: true}
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: DRIVER_PUBLIC_URL, value: "https://smart-grid-ev-review-9e9.denmarkeast.cloudapp.azure.com/driver"}
+      # /home "Failure and recovery" drills: RBAC and kube-api egress in chaos.yaml.
+      - op: add
+        path: /spec/template/spec/serviceAccountName
+        value: ui-chaos
+      - op: replace
+        path: /spec/template/spec/automountServiceAccountToken
+        value: true
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: CHAOS_ENABLED, value: "1"}
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: CHAOS_BROKER_POD, value: grid-replicas-1}
 
   # ── Flink: keyed by transformer, bounded state, two subtasks on the dedicated node ─────────
   # JobManager and TaskManager share the Flink node (taint grid-role=flink): the ReadWriteOnce
@@ -202,26 +228,53 @@ patches:
       # 2026-11-27: a 384m heap hit OutOfMemoryError (transactional producer state from Flink's
       # 2 s checkpoints plus ~3 h of segments). The JVM hung instead of exiting, so Kubernetes
       # never restarted it. Larger heap, and exit on OOM so the container restarts.
+      # 2026-12-04: 768m OOMed again on 7 days of expired transactional IDs; the root fix is the
+      # one-hour expiration in the base Kafka config, the heap has headroom to load the backlog.
       - op: replace
         path: /spec/resources/limits/memory
-        value: 1536Mi
+        value: 2Gi
       - op: replace
         path: /spec/resources/requests/memory
-        value: 1Gi
+        value: 1536Mi
       - op: replace
         path: /spec/jvmOptions/-Xms
-        value: 768m
+        value: 1280m
       - op: replace
         path: /spec/jvmOptions/-Xmx
-        value: 768m
+        value: 1280m
       - op: add
         path: /spec/jvmOptions/-XX
         value: {ExitOnOutOfMemoryError: "true"}
+
+  # Three brokers (pools brokers + replicas): RF 3 with min ISR 2 tolerates one broker loss.
+  - target: {kind: Kafka, name: grid}
+    patch: |-
+      - op: add
+        path: /spec/kafka/config/default.replication.factor
+        value: 3
+      - op: add
+        path: /spec/kafka/config/min.insync.replicas
+        value: 2
+      - op: add
+        path: /spec/kafka/config/offsets.topic.replication.factor
+        value: 3
+      - op: add
+        path: /spec/kafka/config/transaction.state.log.replication.factor
+        value: 3
+      - op: add
+        path: /spec/kafka/config/transaction.state.log.min.isr
+        value: 2
 
   # ── Rolling data: three hours, with a size cap per partition as a backstop ───────────────
   # Kafka only deletes closed segments, so segments are small and roll every ten minutes.
   - target: {kind: KafkaTopic}
     patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 3
+      - op: replace
+        path: /spec/config/min.insync.replicas
+        value: 2
       - op: add
         path: /spec/config/segment.ms
         value: 600000

@@ -543,7 +543,7 @@ def main(argv=None):
     parser.add_argument('--bearer-file')
     parser.add_argument('--start-flink', action='store_true')
     parser.add_argument('--duration', type=int, default=130)
-    parser.add_argument('--config', help='private JSON environment from integration_setup')
+    parser.add_argument('--config', help='private JSON file of INTEGRATION_* settings')
     args = parser.parse_args(argv)
     if args.check_gate:
         if args.report is None:

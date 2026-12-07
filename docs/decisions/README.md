@@ -46,5 +46,6 @@ Each ADR records context, decision, alternatives, consequences and date in `ADR-
 - [ADR-035](ADR-035-local-observability.md): local observability and collected incident evidence.
 - [ADR-036](ADR-036-grid-incident-investigator.md): bounded deterministic Grid Incident Investigator.
 - [ADR-037](ADR-037-continuous-fleet-and-rolling-retention.md): continuous fleet, bounded keyed state and rolling retention. Amends ADR-027 and ADR-030.
+- [ADR-038](ADR-038-llm-grid-agent-guardrails.md): LLM grid agent decides plan limits inside deterministic guardrails; the formula is the ceiling and the fallback.
 
 Deferred: cloud provider and budget beyond the AKS review, external model provider and credentials, repository license (choose before a public release, with SBOMs and scans).

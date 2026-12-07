@@ -203,6 +203,45 @@ class Control:
         row = db.execute('SELECT state FROM action_plans WHERE transformer_id=%s AND active', (tx,)).fetchone()
         return row[0] if row else None
 
+    def thresholds(self, state, source):
+        """New policy version with source's thresholds. Active sagas keep their own policy snapshot; restores use the new thresholds."""
+        policy = dict(state['policy'], version=state['policy']['version'] + 1,
+                      **{k: source[k] for k in ('warning_pct', 'critical_pct', 'recovery_pct')})
+        validate('Policy', policy)
+        state['policy'] = policy
+        state['recovery'], state['recovery_end'] = 0, None
+
+    def release(self, state):
+        self.thresholds(state, default_policy())
+        state.pop('operating_limit', None)
+
+    def operating_plan(self, event, key, now):
+        """Apply or release a planner operating limit through the durable inbox."""
+        stamp(now)
+        validate('Plan', event)
+        p = event['payload']
+        if key != p['transformer_id']:
+            raise ValueError('PARTITION_KEY')
+        with self.transaction() as db:
+            version, state = self.transformer(db, key)
+            if not self.inbox(db, 'plan', event, now):
+                return 'DUPLICATE'
+            if instant(p['valid_until']) <= now:
+                return 'EXPIRED'
+            limit = state.get('operating_limit')
+            if event['event_type'] == 'plan.released':
+                if not limit or limit['plan_id'] != p['plan_id']:
+                    return 'STALE_RELEASE'
+                self.release(state)
+                outcome = 'RELEASED'
+            else:
+                self.thresholds(state, p)
+                state['operating_limit'] = {k: p[k] for k in (
+                    'plan_id', 'valid_until', 'rating_factor', 'critical_pct', 'trigger', 'approved_by')}
+                outcome = 'APPLIED'
+            self.save_transformer(db, key, version, state)
+            return outcome
+
     @traced('control.load', event_arg=1)
     def load(self, event, key, now):
         stamp(now)
@@ -227,6 +266,10 @@ class Control:
                 return 'HISTORICAL'
             state['latest'] = p
             valid = fresh(p, now)
+            limit = state.get('operating_limit')
+            if limit and now >= instant(limit['valid_until']):
+                # An expired operating limit lapses even if its release event never arrives.
+                self.release(state)
             policy = state['policy']
             state['health'] = ('SAFE_HOLD' if not valid else 'CRITICAL' if p['utilization_pct'] >= policy['critical_pct']
                                else 'WARNING' if p['utilization_pct'] >= policy['warning_pct'] else 'NORMAL')
@@ -285,9 +328,12 @@ class Control:
             state['health'], state['recovery'], state['recovery_end'] = 'SAFE_HOLD', 0, None
             return
         p, policy = state['latest'], a['policy']
+        # Restore against the limit in force now, not the saga's snapshot: an operating limit that lapsed or was
+        # released mid-saga must not hold chargers forever, and one tightened mid-saga delays the restore.
+        limits = state['policy']
         safe = (fresh(p, now) and a['confirmed_at'] is not None
                 and instant(p['window_start']) >= instant(a['confirmed_at'])
-                and p['utilization_pct'] <= policy['recovery_pct'])
+                and p['utilization_pct'] <= limits['recovery_pct'])
         new_window = previous is None or p['window_id'] != previous['window_id']
         if not safe:
             state['recovery'], state['recovery_end'] = 0, None
@@ -301,7 +347,7 @@ class Control:
         if a['status'] != 'RECOVERY_MONITORING' or state['recovery'] < policy['recovery_windows']:
             return
         # Restoring the full previous rates must not re-enter CRITICAL.
-        if p['net_load_kw'] + a['confirmed'] >= p['capacity_kw'] * (policy['critical_pct'] / 100):
+        if p['net_load_kw'] + a['confirmed'] >= p['capacity_kw'] * (limits['critical_pct'] / 100):
             state['health'] = 'SAFE_HOLD'
             return
         current = {d['device_id']: d for d in candidates(
@@ -451,6 +497,10 @@ class Control:
             for (a,) in rows:
                 attempts = a.get('compensations', 0)
                 restores = self.commands(db, a['id'], 'RESTORE')
+                if restores and all(c['status'] == 'APPLIED' for c in restores):
+                    # Restores confirmed late (e.g. after a leadership change held the plan): nothing left to undo.
+                    self.transition(db, a, 'COMPLETED', now, 'all restores confirmed')
+                    continue
                 if not a['allocations'] or attempts >= 3 or any(c['status'] in ('PENDING', 'APPLIED') for c in restores):
                     continue
                 if (now - instant(a['transition_time'])).total_seconds() < hold_seconds:

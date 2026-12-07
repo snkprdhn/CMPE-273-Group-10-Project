@@ -169,6 +169,43 @@ with generated `pb` request messages for further fixtures.
   Kafka retry counts, bounded queue use, delivery failures, command outcomes,
   Registry errors and committed offsets. No measured throughput/SLO claim is made.
 
+## Fleet charging sessions
+
+`devices.fleet` gives every hero charger a simulated session (`devices/sessions.py`, see the
+[product direction](../docs/design/PRODUCT_DIRECTION.md#fleet-changes-devices)). `tx-004` is the
+SJ Logistics Depot (14 `DEPOT_VAN` sessions, Ford E-Transit, 80 kWh, target 90%); `tx-001`, `tx-002`,
+`tx-003` and `tx-005` are home `DRIVER` sessions (60 to 82 kWh, target 80 to 90%). Charge level integrates
+delivered power times `FLEET_SOC_ACCEL` (default 20). A session ends at its target or departure and a new car
+arrives at 20 to 50% (vans depart 60 to 120 minutes later, the first ones staggered 10 to 100 minutes out;
+drivers 30 to 90). All choices are deterministic per charger and session number, so a restart starts over
+with the same cars. Without `EDGE_DSN` the sessions follow offered power. The demand model, incident cycle,
+topology and Registry capabilities are unchanged.
+
+A session is protected while a Boost is active (at most 2 per transformer) or, for a van, when the time to
+target at 7.2 kW × 1.2 reaches its departure (at most 3 protected vans per depot, Boosts included, most
+urgent first). Hero readings carry `session_id`, `departure_time` and the effective `priority`: 100 when
+protected, otherwise the registered 1 to 3.
+
+`eta_ready` projects the finish at 7.2 kW while the car is throttled or protected (throttles are short and a
+protected car is not newly throttled) and at the current rate otherwise; it is null when that rate is 0.
+`on_time` is `eta_ready <= departure_time`, so a van whose protection has just started is not reported late while
+full rate still makes its departure. `at_risk` is true when the target cannot be reached by departure even at
+7.2 kW from now. A protected (priority 100) or boosted charger demands the full 7.2 kW, so whenever it is not
+throttled it delivers the rate the projection assumes.
+
+Control-port endpoints (same bearer token and 1 KiB body limit as `/inject`):
+
+| Method and path | Body | Response |
+|---|---|---|
+| `GET /sessions[?transformer=tx-004][&role=DRIVER\|DEPOT_VAN]` | | `{"sessions": [Session]}`; 400 on unknown or repeated parameters |
+| `GET /sessions/{device_id}` | | `Session`, 404 unknown |
+| `POST /boost` | `{"device_id", "minutes": 15\|30\|60}` | `Session`; 409 `{"error": "boost slots full", "retry_after_seconds": N}` |
+| `GET /disorder` | | `{"active": bool, "until": "...Z" or null}` |
+| `POST /disorder` | `{"seconds": 10..300}` (integer) | `{"until": "...Z"}`; while active every reading is sent 0..8 s after its event time (below the aggregation's 10 s watermark delay) and each tick's sends are shuffled |
+| `POST /ready_by` | `{"device_id", "ready_by": "...Z" (now+5 min..now+12 h), "target_soc_pct": 50..100}` | `Session` |
+
+Bodies must contain exactly the listed fields (400 otherwise); unknown devices return 404.
+
 ## Configuration
 
 CLI has precedence over safe defaults;
@@ -192,6 +229,7 @@ environment, never production infrastructure.
 | `REGISTRY_FLUSH_MB` | `256`; high-watermark MiB cap before `operations` flush (`0` disables) | No |
 | `EDGE_COMMAND_TTL_HOURS`, `EDGE_PRUNE_INTERVAL_SECONDS` | `24`, `300`; PostgreSQL gateway command dedup TTL and prune cadence | No |
 | `EDGE_COMMAND_FLUSH_MB` | `64`; high-watermark MiB cap on `edge_commands` (`0` disables) | No |
+| `FLEET_SOC_ACCEL` | `20`; positive demo charge-level acceleration for fleet sessions | No |
 
 Separate runtime locks/venvs keep Registry independent of Kafka libraries and
 simulation independent of PostgreSQL/gRPC. The combined test lock is not an

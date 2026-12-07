@@ -62,7 +62,7 @@ def main():
                 'group.id': prefix + 'action.control.v1', 'enable.auto.commit': False,
                 'enable.auto.offset.store': False, 'auto.offset.reset': 'earliest',
                 'isolation.level': 'read_committed', 'allow.auto.create.topics': False})
-            topics = [prefix + 'grid.transformer-load.v1', prefix + 'grid.command-result.v1']
+            topics = [prefix + 'grid.transformer-load.v1', prefix + 'grid.command-result.v1', prefix + 'grid.plan.v1']
             if isinstance(registry, Registry):
                 topics.append(prefix + 'grid.telemetry.v1')
             consumer.subscribe(topics)
@@ -94,7 +94,7 @@ def main():
                     elif message.topic().endswith('grid.telemetry.v1'):
                         # Charger observations are advisory input. One malformed or hostile record
                         # must not stop control: count it, log a bounded sample, and move on.
-                        # Authoritative load and result records below still fail closed.
+                        # Authoritative load, plan and result records below still fail closed.
                         telemetry_seen += 1
                         try:
                             event, key = json.loads(message.value()), message.key().decode()
@@ -113,7 +113,9 @@ def main():
                         # Decode first: malformed records still fail at the wire boundary.
                         event, key = json.loads(message.value()), message.key().decode()
                         with boundary('kafka.process', message.headers(), event):
-                            handler = control.load if message.topic().endswith('grid.transformer-load.v1') else control.result
+                            topic = message.topic()
+                            handler = (control.load if topic.endswith('grid.transformer-load.v1')
+                                       else control.operating_plan if topic.endswith('grid.plan.v1') else control.result)
                             try:
                                 handler(event, key, now)
                             except Conflict as exc:
@@ -121,7 +123,8 @@ def main():
                                 # retried restore can be answered twice. The first accepted record stays authoritative;
                                 # the conflicting copy is logged and not applied. Any other conflict (a stale saga
                                 # version) still stops the worker.
-                                allowed = {'grid.transformer-load.v1': 'EVENT_ID_REUSED', 'grid.command-result.v1': 'CONFLICTING_RESULT'}
+                                allowed = {'grid.transformer-load.v1': 'EVENT_ID_REUSED', 'grid.plan.v1': 'EVENT_ID_REUSED',
+                                           'grid.command-result.v1': 'CONFLICTING_RESULT'}
                                 if allowed.get(message.topic().removeprefix(prefix)) != str(exc):
                                     raise
                                 log('RECORD_CONFLICT_SKIPPED', error_category=str(exc).lower())

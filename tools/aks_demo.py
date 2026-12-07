@@ -20,6 +20,8 @@ KUBECTL = str(ROOT / '.venv/bin/kubectl')
 
 GROUPS = {
     'fleet': ['Deployment/fleet', 'Service/fleet', 'PodMonitor/fleet', 'NetworkPolicy/fleet-ingress', 'NetworkPolicy/ui-fleet-egress'],
+    'planner': ['Deployment/planner', 'Service/planner', 'NetworkPolicy/planner-ingress', 'NetworkPolicy/planner-egress',
+                'NetworkPolicy/kafka-planner-ingress', 'NetworkPolicy/ui-planner-egress'],
 }
 
 
