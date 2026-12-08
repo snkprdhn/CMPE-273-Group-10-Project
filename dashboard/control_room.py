@@ -36,7 +36,7 @@ body.cr { background:#09090b; color:#e4e4e7; }
 .cr .cr-link { min-height:22px; padding:0 4px; }
 .cr-behind { font-size:12px; color:#fbbf24; white-space:nowrap; }
 .cr-hint { font-size:12px; white-space:nowrap; }
-.cr-card h3 { white-space:nowrap; margin:0 0 6px; font-size:12px; letter-spacing:.09em; text-transform:uppercase; color:#a1a1aa; font-weight:700; }
+.cr-card h3 { white-space:nowrap; margin:0 0 6px; font-size:12px; line-height:1.2; letter-spacing:.09em; text-transform:uppercase; color:#a1a1aa; font-weight:700; }
 .cr-kpis { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:12px; width:100%; }
 .cr-kpi { background:#18181b; border:1px solid #27272a; border-radius:10px; padding:6px 14px 4px; min-width:0; }
 .cr-kpi .k { color:#a1a1aa; font-size:11px; letter-spacing:.09em; text-transform:uppercase; font-weight:700; }
@@ -77,7 +77,7 @@ body.cr { background:#09090b; color:#e4e4e7; }
 .cr-step .sub { display:block; font-size:10px; font-weight:400; }
 .cr-note { font-size:11px; color:#a1a1aa; margin-top:2px; }
 .cr .cr-topo.nicegui-echart { height:222px !important; }
-.cr .cr-detail.nicegui-echart { height:188px !important; }
+.cr .cr-detail.nicegui-echart { height:160px !important; }
 .cr .cr-fleet.nicegui-echart { height:166px !important; }
 .cr-log { max-height:224px; }
 @media(max-height:760px) {
@@ -87,7 +87,7 @@ body.cr { background:#09090b; color:#e4e4e7; }
   .cr .cr-topo.nicegui-echart { height:156px !important; } .cr .cr-detail.nicegui-echart { height:150px !important; } .cr-kpi .nicegui-echart, .cr-hint { display:none; }
   .cr .cr-fleet.nicegui-echart { height:150px !important; } .cr-log { max-height:190px; }
   .cr-saga { gap:10px; } .cr-step { padding:2px 4px; font-size:10px; }
-  .cr-step + .cr-step:before { left:-8px; } .cr .q-footer { min-height:0; } .cr-note { display:none; }
+  .cr-step + .cr-step:before { left:-8px; } .cr .q-footer { min-height:0; } .cr-note, .cr-why { display:none; }
 }
 .cr-stage { min-width:0; } .cr-stage .t { font-size:11px; letter-spacing:.09em; text-transform:uppercase; color:#a1a1aa; font-weight:700; }
 .cr-stage .n { font-size:20px; font-weight:700; line-height:1.2; } .cr-stage .d { font-size:12px; color:#a1a1aa; }

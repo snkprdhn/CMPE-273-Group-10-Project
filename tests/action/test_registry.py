@@ -215,7 +215,7 @@ def test_real_grpc_wire_auth_and_generated_serialization(adapter):
     class Service(module.rpc.DeviceRegistryServicer):
         def ListEligibleChargers(self, request, context):
             assert dict(context.invocation_metadata())['authorization'] == 'Bearer test-token'
-            assert context.time_remaining() <= 2
+            assert context.time_remaining() <= 2.05       # the grpc-timeout header rounds the 2 s client deadline up slightly
             assert request.transformer_id == 'tx-fixture'
             return page([snaps[0]['device']], now)
     server = grpc.server(ThreadPoolExecutor(max_workers=1))

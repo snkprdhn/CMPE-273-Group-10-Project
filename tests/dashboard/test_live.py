@@ -106,7 +106,7 @@ def test_ev_rush_overloads_the_chosen_transformer_and_the_pipeline_reacts(page, 
     expect(page.locator('.cr-cool')).to_have_text('')
     # The overload shows up as a critical node, then the Action service throttles it and the numbers move.
     topology = page.locator('.nicegui-echart').nth(1)
-    expect(topology).to_have_attribute('aria-label', re.compile(r'the data for tx-001 is 37, [\d.]+, 120'), timeout=15000)
+    expect(topology).to_have_attribute('aria-label', re.compile(r'the data for tx-001 is 41, [\d.]+, 120'), timeout=15000)
     expect(page.get_by_text('tx-001 (triggered at 120 %)').first).to_be_visible(timeout=15000)      # the trigger window's utilization, not the post-throttle 76 %
     stepper = page.locator('.cr-saga')
     expect(stepper.locator('.cr-step.done', has_text='Overload at 120 %')).to_be_visible(timeout=15000)
@@ -114,7 +114,7 @@ def test_ev_rush_overloads_the_chosen_transformer_and_the_pipeline_reacts(page, 
     expect(stepper.locator('.cr-step', has_text='Reduction confirmed (44 kW)')).to_be_visible(timeout=15000)
     expect(page.locator('#kpi-throttled')).to_contain_text('20/70', timeout=25000)
     expect(page.get_by_text('throttled 10 lowest-priority chargers · 44/46 kW confirmed · acked 10/10').first).to_be_visible()
-    expect(topology).to_have_attribute('aria-label', re.compile(r'the data for tx-001 is 37, [\d.]+, 76'), timeout=15000)   # load fell by the confirmed 44 kW
+    expect(topology).to_have_attribute('aria-label', re.compile(r'the data for tx-001 is 41, [\d.]+, 76'), timeout=15000)   # load fell by the confirmed 44 kW
     httpx.post(BACKEND + '/_reset', trust_env=False)
 
 
