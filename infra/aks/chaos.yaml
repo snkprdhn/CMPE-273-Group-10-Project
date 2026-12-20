@@ -1,0 +1,52 @@
+# /home "Failure and recovery" drills (dashboard/chaos.py): the UI may delete one Kafka broker pod or rollout-restart
+# the action Deployment, nothing else. Takes effect only when the UI Deployment uses serviceAccountName ui-chaos and
+# sets CHAOS_ENABLED=1.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ui-chaos
+  namespace: platform
+  labels: {grid-stage: policy}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ui-chaos
+  namespace: platform
+  labels: {grid-stage: policy}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    resourceNames: [grid-brokers-0, grid-brokers-1, grid-brokers-2, grid-replicas-1, grid-replicas-2]
+    verbs: [delete]
+  - apiGroups: [apps]
+    resources: [deployments]
+    resourceNames: [action]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ui-chaos
+  namespace: platform
+  labels: {grid-stage: policy}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: ui-chaos}
+subjects:
+  - {kind: ServiceAccount, name: ui-chaos, namespace: platform}
+---
+# The platform namespace denies egress by default (infra/kind/base/policy.yaml); same shape as lease-and-topic-api in edge.yaml.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: ui-kube-api
+  namespace: platform
+  labels: {grid-stage: policy}
+spec:
+  endpointSelector:
+    matchLabels: {grid-app: ui}
+  egress:
+    - toEntities: [kube-apiserver]
+      toPorts:
+        - ports:
+            - {port: "443", protocol: TCP}
+            - {port: "6443", protocol: TCP}
