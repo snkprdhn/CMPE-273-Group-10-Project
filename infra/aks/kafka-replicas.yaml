@@ -1,0 +1,32 @@
+# Two broker-only nodes (ids 1, 2) so partitions can run at RF 3 / min ISR 2.
+# Pool `brokers` stays at one combined controller+broker: Strimzi 0.45 cannot scale KRaft controllers.
+apiVersion: kafka.strimzi.io/v1beta2
+kind: KafkaNodePool
+metadata:
+  name: replicas
+  labels:
+    strimzi.io/cluster: grid
+    grid-stage: kafka
+spec:
+  replicas: 2
+  roles: [broker]
+  storage:
+    type: jbod
+    volumes:
+      - id: 0
+        type: persistent-claim
+        size: 8Gi
+        class: grid-ssd
+        deleteClaim: false
+  resources:
+    requests: {cpu: 250m, memory: 1280Mi}
+    limits: {cpu: "1", memory: 2Gi}
+  jvmOptions:
+    -Xms: 1g
+    -Xmx: 1g
+    -XX: {ExitOnOutOfMemoryError: "true"}
+  template:
+    pod:
+      metadata:
+        labels: {grid-app: kafka}
+      terminationGracePeriodSeconds: 60
